@@ -9,6 +9,7 @@
 //     [--pitch-shift st] [--speaker-id N]
 //     [--threads 4 --pin 0,2,4,6] [--device N] [--precision default|fp32|fp16] [--cache DIR] [--seed N]
 //     [--index X.index --index-ratio 0..1 --protect 0..0.5]   feature index (faiss IVF Flat file)
+//     [--gate-keep SEC]   play the end of the closed chunk before when the gate opens (rvcn_stream_set_gate_keep)
 //     [--highpass HZ] [--lowpass HZ] [--gate-db DB] [--level-match RATE]   noise control (rvcn_stream_set_noise): each
 //                             option turns its step on
 //     [--index-switch C:R:P]  after C chunks of input call rvcn_stream_set_index(R, P) (change while running)
@@ -144,6 +145,10 @@ int main(int argc, char** argv) {
     }
     std::printf("NOISE highpass=%d (%.0f Hz) lowpass=%d (%.0f Hz) gate=%d (%.1f dB) level_match=%d (rate %.2f)\n", nz.highpass, nz.highpass_hz,
                 nz.lowpass, nz.lowpass_hz, nz.gate, nz.gate_db, nz.level_match, nz.level_match_rate);
+  }
+  if (a.count("gate-keep") && rvcn_stream_set_gate_keep(s, std::atof(a["gate-keep"].c_str())) != RVCN_OK) {
+    std::fprintf(stderr, "set_gate_keep failed: %s\n", rvcn_last_error(nullptr));
+    return 1;
   }
   size_t switch_at = size_t(-1);
   float switch_ratio = 0.f, switch_protect = 0.5f;

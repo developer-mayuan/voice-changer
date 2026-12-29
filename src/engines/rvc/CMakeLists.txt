@@ -88,6 +88,12 @@ target_compile_options(rvcn_stream_tool PRIVATE -Wall -Wextra)
 # the executable must export nothing, but dladdr() has to resolve the address of a function inside it
 set_target_properties(rvcn_stream_tool PROPERTIES ENABLE_EXPORTS OFF)
 
+# The kept start of the noise gate, with a backend that returns its input (it takes the place of the Metal backend)
+add_executable(rvcn_gate_keep_check tools/rvcn_gate_keep_check.cpp src/rvcn_stream.cpp src/rvcn_c.cpp)
+target_compile_definitions(rvcn_gate_keep_check PRIVATE RVCN_WITH_METAL)
+target_include_directories(rvcn_gate_keep_check PRIVATE src)
+target_link_libraries(rvcn_gate_keep_check PRIVATE rvcn ${CMAKE_DL_LIBS})
+
 # Graphs of the GPU backends (include/rvcn/dml) evaluated by the CPU reference interpreter: no GPU needed
 add_executable(rvcn_graph_check tools/rvcn_graph_check.cpp tools/alloc_counter.cpp)
 target_link_libraries(rvcn_graph_check PRIVATE rvcn)

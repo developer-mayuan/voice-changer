@@ -339,6 +339,16 @@ typedef struct rvcn_noise_state {
 } rvcn_noise_state;
 RVCN_API void rvcn_noise_config_init(rvcn_noise_config* cfg);
 RVCN_API int rvcn_stream_set_noise(rvcn_stream* s, const rvcn_noise_config* cfg);
+/* The gate opens only for a whole chunk, so a soft start of a word that lies in the closed chunk before is lost.  With
+ * sec > 0 (0..0.5, a multiple of 0.01; default 0: off, everything as described above) the end of that chunk is
+ * converted and played too, faded in, when the gate opens: at most one chunk, and less while an earlier delay (see
+ * below) is not taken back yet.
+ * The output is then longer than the input by that much, and so is the delay; the next chunks of silence are shorter
+ * by it until the delay is as before, so it does not add up (the fade is never cut: with a crossfade as long as the
+ * chunk nothing can be taken back, and the delay stays longer by at most sec).  The chunk that opens the gate takes two
+ * conversions; rvcn_stream_get_times gives the sum of both, rvcn_stream_resample_ms leaves the kept part out.
+ * RVCN_ERR_UNSUPPORTED with the causal HuBERT of lite mode 2.  Live: takes effect with the next chunk. */
+RVCN_API int rvcn_stream_set_gate_keep(rvcn_stream* s, double sec);
 RVCN_API int rvcn_stream_get_noise_state(const rvcn_stream* s, rvcn_noise_state* st);
 
 /* Checks an index file without loading the vectors (type, dimension, list table against the file size). */
