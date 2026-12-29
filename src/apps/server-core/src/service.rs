@@ -2315,6 +2315,71 @@ const BURST_WINDOW: Duration = Duration::from_secs(10);
 /// 動作中の要約を書く間隔。
 const SUMMARY_EVERY: Duration = Duration::from_secs(60);
 
+/// GPU での変換が続けてこの回数失敗したら止める。それまでは、失敗したブロックを無音にして続ける。
+const MAX_FAILED_IN_A_ROW: u32 = 3;
+
+/// [`convert_or_silence`] が使うエンジンの操作 (テストでは、失敗を模擬するものに替える)。
+trait Convert {
+    /// `n_in` サンプルを渡したときに返る出力サンプル数。
+    fn expected(&self, n_in: usize) -> usize;
+    fn convert(&mut self, input: &[f32], out: &mut Vec<f32>) -> rvcn::Result<()>;
+    fn reset(&mut self) -> rvcn::Result<()>;
+    /// ノイズゲートで変換しなかったチャンクの数 (リセットで 0 に戻る)。
+    fn gated(&self) -> u64;
+}
+
+impl Convert for rvcn::Engine {
+    fn expected(&self, n_in: usize) -> usize {
+        self.output_bound(n_in)
+    }
+    fn convert(&mut self, input: &[f32], out: &mut Vec<f32>) -> rvcn::Result<()> {
+        out.extend_from_slice(self.process(input)?);
+        Ok(())
+    }
+    fn reset(&mut self) -> rvcn::Result<()> {
+        rvcn::Engine::reset(self)
+    }
+    fn gated(&self) -> u64 {
+        self.noise_state().gated_chunks
+    }
+}
+
+/// 1 ブロックを変換して `out` に入れる。GPU での実行時の失敗は、続けて [`MAX_FAILED_IN_A_ROW`] 回になるまでは、そのブロックを
+/// 同じ長さの無音にし、エンジンの履歴を消して続ける (Ok(Some(失敗の内容)))。Err のときは止める。
+/// `failed` は続けて失敗した回数。実際に変換できたときだけ 0 に戻す (ゲートで変換しなかったブロックは GPU を使っていない)。
+fn convert_or_silence(
+    engine: &mut impl Convert,
+    gpu: bool,
+    input: &[f32],
+    out: &mut Vec<f32>,
+    failed: &mut u32,
+) -> Result<Option<String>, String> {
+    let (expected, gated) = (engine.expected(input.len()), engine.gated());
+    out.clear();
+    let Err(e) = engine.convert(input, out) else {
+        if engine.gated() == gated {
+            *failed = 0;
+        }
+        return Ok(None);
+    };
+    out.clear(); // 失敗したブロックの音は使わない
+    *failed += 1;
+    if !gpu || !matches!(e, rvcn::Error::Runtime(_)) || *failed >= MAX_FAILED_IN_A_ROW {
+        return Err(e.to_string());
+    }
+    engine
+        .reset()
+        .map_err(|r| format!("{e}; reset failed: {r}"))?;
+    out.resize(expected, 0.0);
+    Ok(Some(e.to_string()))
+}
+
+/// 状態の変わり目としてログに書くエラー。動作中の `last_error` は、無音にして続けている失敗の表示なので含めない
+/// (含めると、変換が始まっていないのに "started" と書いてしまう)。
+fn logged_error<'a>(state: &State, last_error: &'a Option<String>) -> Option<&'a str> {
+    last_error.as_deref().filter(|_| *state != State::Running)
+}
+
 struct Worker {
     log: WorkerLog,
     affinity: Affinity,
@@ -2338,6 +2403,8 @@ struct Worker {
     engine_epoch: u64,
     desired: Desired,
     engine: Option<(EngineKey, rvcn::Engine)>,
+    /// 変換が続けて失敗した回数。
+    failed: u32,
     io: Option<Io>,
     /// 素通し用 (入力レート → 出力レート)。素通しはエンジンを通らないので、ここだけ自前で変換する。
     pass: Option<Resampler>,
@@ -2392,6 +2459,7 @@ impl Worker {
             engine_epoch: 0,
             desired,
             engine: None,
+            failed: 0,
             io: None,
             pass: None,
             passthrough: false,
@@ -2481,7 +2549,11 @@ impl Worker {
         let s = self.shared.status.lock().unwrap().clone();
         let state = format!(
             "{:?}|{:?}|{:?}|{:?}|{:?}",
-            s.state, s.model, s.last_error, s.input_device, s.output_device
+            s.state,
+            s.model,
+            logged_error(&s.state, &s.last_error),
+            s.input_device,
+            s.output_device
         );
         if state != self.log.state {
             self.log.state = state;
@@ -3110,6 +3182,7 @@ impl Worker {
         let Some(model) = d.model.clone().filter(|_| d.running) else {
             // 停止: デバイスを放す。エンジンはモデルと構成が同じなら次の開始で使い回す。
             self.io = None;
+            self.failed = 0;
             if d.model.is_none() || d.engine_epoch != self.engine_epoch {
                 self.engine = None;
                 self.engine_epoch = d.engine_epoch;
@@ -3296,6 +3369,7 @@ impl Worker {
                     self.rates = (info.in_sample_rate, info.out_sample_rate);
                     self.pass = None;
                     self.engine = Some((key, engine));
+                    self.failed = 0;
                     rebuilt = true;
                 }
                 Err(e) => {
@@ -3552,7 +3626,7 @@ impl Worker {
         let mut noise = NoiseStatus::default();
         let mut block = std::mem::take(&mut self.buf_out);
         block.clear();
-        let mut error = None;
+        let (mut error, mut silenced) = (None, None);
         // 素通しと変換を切り替えたら、使っていなかった側の古い履歴を消す (残すと、切り替え前の声の断片が混ざる)
         if passthrough != self.passthrough {
             self.passthrough = passthrough;
@@ -3574,9 +3648,20 @@ impl Worker {
             }
         } else if let Some((_, engine)) = self.engine.as_mut() {
             // 1 チャンク分を渡すので、1 チャンク分の出力が返る (周波数変換・SOLA・クロスフェードはエンジンの中)
-            match engine.process(&self.buf_in) {
-                Ok(out) => block.extend_from_slice(out),
-                Err(e) => error = Some(e.to_string()),
+            let gpu = self.desired.global.backend != "cpu";
+            let done = convert_or_silence(engine, gpu, &self.buf_in, &mut block, &mut self.failed);
+            if let Ok(Some(e)) | Err(e) = &done {
+                log_error!(
+                    "convert",
+                    "a block failed block={} in_a_row={} message={e:?}",
+                    self.perf.blocks,
+                    self.failed
+                );
+            }
+            match done {
+                Ok(None) => {}
+                Ok(Some(e)) => silenced = Some(e),
+                Err(e) => error = Some(e),
             }
             self.perf.index_ms_last = engine.index_ms();
             self.perf.resample_ms_last = engine.resample_ms();
@@ -3592,6 +3677,9 @@ impl Worker {
             self.buf_out = block;
             self.fail(e);
             return;
+        }
+        if let Some(e) = silenced {
+            self.set_status(|s| s.last_error = Some(format!("engine: {e} (this block was silent)")));
         }
         // モニタには、出力ゲインを掛ける前の音声を渡す (モニタの音量は monitor_gain_db だけで決まる)
         let out_rate = self.rates.1;
@@ -3760,5 +3848,139 @@ mod tests {
             "original"
         );
         assert!(!uses_causal_hubert("lite1", "cpu", "contentvec"));
+    }
+
+    /// 変換の失敗を模擬するエンジン。1 ブロックごとに 1 つずつ `plan` のとおりに振る舞う。
+    #[derive(Default)]
+    struct Fake {
+        plan: std::collections::VecDeque<Step>,
+        reset_fails: bool,
+        resets: usize,
+        gated: u64,
+    }
+
+    enum Step {
+        Good,
+        Gated,
+        Fails(rvcn::Error),
+    }
+
+    fn broken() -> Step {
+        Step::Fails(rvcn::Error::Runtime("made up".into()))
+    }
+
+    impl Convert for Fake {
+        fn expected(&self, n_in: usize) -> usize {
+            n_in * 3
+        }
+        fn convert(&mut self, input: &[f32], out: &mut Vec<f32>) -> rvcn::Result<()> {
+            let step = self.plan.pop_front().unwrap();
+            let level = if matches!(step, Step::Gated) { 0.0 } else { 0.5 };
+            out.resize(input.len() * 3, level); // 失敗するときも、先に大きな音を書く
+            match step {
+                Step::Good => Ok(()),
+                Step::Gated => {
+                    self.gated += 1;
+                    Ok(())
+                }
+                Step::Fails(e) => Err(e),
+            }
+        }
+        // 本物は、リセットの直後の 1 ブロックだけゲートを開けて始める。ここではそれを模擬しない (計画のとおりに動く)
+        fn reset(&mut self) -> rvcn::Result<()> {
+            self.resets += 1;
+            self.gated = 0;
+            if self.reset_fails {
+                return Err(rvcn::Error::Runtime("no reset".into()));
+            }
+            Ok(())
+        }
+        fn gated(&self) -> u64 {
+            self.gated
+        }
+    }
+
+    /// ブロックごとの結果: 音の大きさ (すべてのサンプルが同じことも確かめる)、または止めた理由。止めたらそこで終わる。
+    fn play(engine: &mut Fake, gpu: bool) -> Vec<Result<f32, String>> {
+        let (input, mut failed, mut results) = ([0.9; 160], 0, Vec::new());
+        while !engine.plan.is_empty() {
+            let mut out = vec![0.7; 5]; // 前のブロックの残り
+            match convert_or_silence(engine, gpu, &input, &mut out, &mut failed) {
+                Ok(message) => {
+                    assert_eq!(out.len(), 480);
+                    assert!(out.iter().all(|v| *v == out[0]));
+                    assert!(message.is_none() || out[0] == 0.0);
+                    results.push(Ok(out[0]));
+                }
+                Err(e) => {
+                    assert!(out.is_empty(), "nothing may be played after the stop");
+                    results.push(Err(e));
+                    break;
+                }
+            }
+        }
+        results
+    }
+
+    fn fake(plan: impl IntoIterator<Item = Step>) -> Fake {
+        Fake {
+            plan: plan.into_iter().collect(),
+            ..Fake::default()
+        }
+    }
+
+    #[test]
+    fn failed_block_is_silent_and_conversion_goes_on() {
+        let mut one = fake([Step::Good, broken(), Step::Good]);
+        assert_eq!(play(&mut one, true), [Ok(0.5), Ok(0.0), Ok(0.5)]);
+        assert_eq!(one.resets, 1);
+        let mut two = fake([broken(), broken(), Step::Good]);
+        assert_eq!(play(&mut two, true), [Ok(0.0), Ok(0.0), Ok(0.5)]);
+        assert_eq!(two.resets, 2);
+    }
+
+    #[test]
+    fn third_failure_in_a_row_stops() {
+        let stopped = Err("rvcn runtime error: made up".to_string());
+        let mut three = fake([broken(), broken(), broken(), Step::Good]);
+        assert_eq!(play(&mut three, true), [Ok(0.0), Ok(0.0), stopped.clone()]);
+        // 変換できたブロックが間にあれば数え直す
+        let mut apart = fake([broken(), broken(), Step::Good, broken(), broken()]);
+        assert_eq!(play(&mut apart, true).len(), 5);
+        assert!(apart.plan.is_empty());
+        // ゲートで変換しなかったブロックは、数え直す理由にならない
+        let mut gated = fake([broken(), Step::Gated, broken(), Step::Gated, broken()]);
+        assert_eq!(
+            play(&mut gated, true),
+            [Ok(0.0), Ok(0.0), Ok(0.0), Ok(0.0), stopped]
+        );
+    }
+
+    #[test]
+    fn other_failures_stop_at_once() {
+        let mut no_reset = fake([broken()]);
+        no_reset.reset_fails = true;
+        let result = play(&mut no_reset, true);
+        assert!(matches!(&result[..], [Err(e)] if e.contains("made up") && e.contains("no reset")));
+        assert!(matches!(&play(&mut fake([broken()]), false)[..], [Err(_)]));
+        for error in [
+            rvcn::Error::Argument("x".into()),
+            rvcn::Error::Load("x".into()),
+            rvcn::Error::Unsupported("x".into()),
+        ] {
+            assert!(matches!(
+                &play(&mut fake([Step::Fails(error)]), true)[..],
+                [Err(_)]
+            ));
+        }
+    }
+
+    /// 動作中の `last_error` が出ても消えても、"started" をもう一度ログに書かない。
+    #[test]
+    fn error_shown_while_running_is_not_a_change_of_state() {
+        let shown = Some("engine: x (this block was silent)".to_string());
+        assert_eq!(logged_error(&State::Running, &shown), None);
+        assert_eq!(logged_error(&State::Running, &None), None);
+        assert_eq!(logged_error(&State::Error, &shown), shown.as_deref());
     }
 }

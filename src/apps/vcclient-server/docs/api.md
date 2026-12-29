@@ -484,7 +484,7 @@ TensorRT ならキャッシュの有無) での前回の実績 (`<data-dir>/buil
   "input_level_db": -6.0, "output_level_db": -4.5,
   "noise": {"gate_closed": bool, "gated_blocks", "level_db", "gain_db"},
   "ws": {"session", "in_sample_rate", "out_sample_rate", "queued_ms", "dropped_ms", "blocks_sent"} | null,
-  "last_error": "<最後のエラー>" | null,
+  "last_error": "<最後のエラー。state が running のままなら、GPU での変換が失敗したブロックを無音にして続けている (続けて 3 回で止まる)。停止しても残り、次の開始か設定の変更で消える>" | null,
   "process_priority": "normal" | "high", "process_priority_warning": "<変えられなかった理由>" | null,
   "sleep_inhibited": bool, "sleep_inhibit_warning": "<抑止を取れなかった理由>" | null,
   "shared_models": {"hubert": SharedFile, "rmvpe": SharedFile, "embedders": [{"name", ...SharedFile}],
