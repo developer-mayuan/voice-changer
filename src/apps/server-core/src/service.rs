@@ -3886,7 +3886,6 @@ mod tests {
                 Step::Fails(e) => Err(e),
             }
         }
-        // 本物は、リセットの直後の 1 ブロックだけゲートを開けて始める。ここではそれを模擬しない (計画のとおりに動く)
         fn reset(&mut self) -> rvcn::Result<()> {
             self.resets += 1;
             self.gated = 0;
