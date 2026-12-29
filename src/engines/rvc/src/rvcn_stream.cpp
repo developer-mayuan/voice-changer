@@ -345,6 +345,12 @@ struct rvcn_stream {
   int hold_left = 0;
   bool converting = true;  // the last chunk was converted (false: the backend has to resume first)
   int64_t gated = 0;
+  // rvcn_stream_set_gate_keep (model-rate samples)
+  int keep = 0;                 // how much of the closed chunk before is played when the gate opens
+  int owed = 0;                 // how much longer the output is than the input for it; the next silence is cut by it
+  int64_t kept_total = 0;       // played so far
+  int64_t cut_total = 0;        // cut from silence so far
+  std::vector<float> prev_win;  // the window of the closed chunk before
   float level_db = -120.f;
   double env_in = 0, env_out = 0, gain = 1;  // level match: smoothed powers, the gain at the end of the last piece
   bool env_fresh = true;
@@ -411,6 +417,8 @@ void clear_state(rvcn_stream* s) {
   s->hold_left = 0;
   s->converting = true;  // the backend has just been reset
   s->gated = 0;
+  s->owed = 0;
+  s->kept_total = s->cut_total = 0;
   s->level_db = -120.f;
   s->env_fresh = true;
   s->gain = 1;
@@ -464,22 +472,24 @@ float* oq_room(rvcn_stream* s, size_t n) {
   return s->oq.data() + s->oq_tail;
 }
 
-// Sends the chunk in s->conv to the output rate and into the queue, and closes the accounts of this chunk.
-int emit_chunk(rvcn_stream* s, double t0, const double* tm) {
-  const int chunk = s->chunk;
-  const float* out = s->conv.data();
-  double rs_out_ms = 0;
+// Sends n samples at the model rate (at most a chunk) to the output rate and into the queue.
+void push_out(rvcn_stream* s, const float* out, int n) {
   size_t made;
   if (s->rs_out.identity()) {
-    std::memcpy(oq_room(s, size_t(chunk)), out, sizeof(float) * size_t(chunk));
-    made = size_t(chunk);
+    std::memcpy(oq_room(s, size_t(n)), out, sizeof(float) * size_t(n));
+    made = size_t(n);
   } else {
-    const double t1 = rvcn::now_ms();
-    made = s->rs_out.process(out, size_t(chunk), oq_room(s, s->rs_out.max_out(size_t(chunk))));
-    rs_out_ms = rvcn::now_ms() - t1;
+    made = s->rs_out.process(out, size_t(n), oq_room(s, s->rs_out.max_out(size_t(n))));
   }
   s->oq_tail += made;
   s->out_produced += int64_t(made);
+}
+
+// Sends the first n samples of s->conv to the output and closes the accounts of this chunk.
+int emit_chunk(rvcn_stream* s, double t0, const double* tm, int n) {
+  const double t1 = rvcn::now_ms();
+  push_out(s, s->conv.data(), n);
+  const double rs_out_ms = s->rs_out.identity() ? 0.0 : rvcn::now_ms() - t1;
   ++s->chunks;
   s->input_end_converted = int64_t(s->rs_in.inputs_for(uint64_t(s->chunks) * uint64_t(s->block)));
   if (s->mark_head == s->marks.size()) {
@@ -499,7 +509,7 @@ int emit_chunk(rvcn_stream* s, double t0, const double* tm) {
 }
 
 // The gate is closed: this chunk is not converted.  What was held back from the last converted chunk fades out, the
-// rest is silence.
+// rest is silence, shorter by what is owed for kept audio (never shorter than the fade).
 int skip_chunk(rvcn_stream* s, double t0, const double* tm) {
   const int xf = s->xfade;
   float* out = s->conv.data();
@@ -509,7 +519,30 @@ int skip_chunk(rvcn_stream* s, double t0, const double* tm) {
   s->converting = false;
   s->gain = 1;
   ++s->gated;
-  return emit_chunk(s, t0, tm);
+  const int cut = std::min(s->owed, s->chunk - xf);
+  s->owed -= cut;
+  s->cut_total += cut;
+  return emit_chunk(s, t0, tm, s->chunk - cut);
+}
+
+// The gate has opened after a closed chunk: converts that chunk too (s->prev_win) and plays its end, so that a soft
+// start of a word that lies in it is not lost.  The chunk that opened the gate joins it like any other.
+int play_kept(rvcn_stream* s, double* tm, char* err, size_t errn) {
+  const int chunk = s->chunk, xf = s->xfade, n = std::min(chunk, s->keep - s->owed);
+  if (n <= 0) return RVCN_OK;
+  const int r = s->be.process_window(s->be.self, s->prev_win.data(), s->model_out.data(), tm, err, errn);
+  if (r != RVCN_OK) return r;
+  float* out = s->conv.data();
+  std::memcpy(out, s->model_out.data(), sizeof(float) * size_t(chunk));
+  std::memcpy(s->carry.data(), s->model_out.data() + chunk, sizeof(float) * size_t(xf));
+  if (s->nz.level_match && s->nz.level_match_rate < 1.f) match_level(s, s->prev_win.data() + (size_t(s->window) - size_t(s->tail16)), out);
+  out += chunk - n;
+  const int f = std::min(n, xf);  // a short part has a shorter fade: it has to end at full level
+  for (int i = 0; i < f; ++i) out[i] *= s->fade[size_t(i * xf / f)];
+  push_out(s, out, n);
+  s->owed += n;
+  s->kept_total += n;
+  return RVCN_OK;
 }
 
 // Converts the collected chunk (s->blk) and appends the result to the output queue.
@@ -525,11 +558,13 @@ int run_chunk(rvcn_stream* s) {
     s->lp[1].run(s->blk.data(), B);
   }
   s->level_db = chunk_level_db(s->blk.data(), B);
+  const bool keep = s->keep > 0 && !s->converting;
+  if (keep) std::memcpy(s->prev_win.data(), s->win.data(), sizeof(float) * W);
   std::memmove(s->win.data(), s->win.data() + B, sizeof(float) * (W - B));
   std::memcpy(s->win.data() + (W - B), s->blk.data(), sizeof(float) * B);
   s->fill = 0;
   char err[512] = "";
-  double tm[4] = {0, 0, 0, 0};
+  double tm[4] = {0, 0, 0, 0}, tm_kept[4] = {0, 0, 0, 0};
   // the gate: open while the level is at the threshold or above, and hold_chunks chunks longer
   bool open = true;
   if (s->nz.gate) {
@@ -556,12 +591,20 @@ int run_chunk(rvcn_stream* s) {
     }
     s->converting = true;
     s->env_fresh = true;
+    if (keep) {
+      const int k = play_kept(s, tm_kept, err, sizeof err);
+      if (k != RVCN_OK) {
+        seterr(err[0] ? err : "backend failure");
+        return k;
+      }
+    }
   }
   const int r = s->be.process_window(s->be.self, s->win.data(), s->model_out.data(), tm, err, sizeof err);
   if (r != RVCN_OK) {
     seterr(err[0] ? err : "backend failure");
     return r;
   }
+  for (int i = 0; i < 4; ++i) tm[i] += tm_kept[i];
   // SOLA: among the sola+1 start positions pick the one whose first `xfade` samples correlate best with the tail
   // kept from the previous chunk, then crossfade (sin^2) into it.
   const int chunk = s->chunk, xf = s->xfade, sola = s->sola;
@@ -598,7 +641,7 @@ int run_chunk(rvcn_stream* s) {
   std::memcpy(s->carry.data(), al + chunk, sizeof(float) * size_t(xf));
   if (s->nz.level_match && s->nz.level_match_rate < 1.f) match_level(s, s->win.data() + (W - size_t(s->tail16)), out);
   else s->gain = 1;
-  return emit_chunk(s, t0, tm);
+  return emit_chunk(s, t0, tm, chunk);
 }
 
 // Accepts n input samples, converting every chunk they complete.
@@ -921,7 +964,9 @@ int rvcn_stream_flush(rvcn_stream* s, float* out, int32_t cap, int32_t* n_out) {
     // everything that corresponds to the input accepted so far: its length at the output rate + the latency
     const int64_t target = (s->in_total * i.out_sample_rate + i.in_sample_rate - 1) / i.in_sample_rate +
                            int64_t(std::ceil(i.latency_sec * i.out_sample_rate - 1e-9));
-    while (!s->flushed && s->in_total > 0 && s->out_produced < target) {
+    // (what is owed comes on top: it is output without input of its own)
+    const auto owed = [&] { return (int64_t(s->owed) * i.out_sample_rate + i.model_sample_rate - 1) / i.model_sample_rate; };
+    while (!s->flushed && s->in_total > 0 && s->out_produced < target + owed()) {
       // zeros up to the end of the current chunk
       int64_t need = int64_t(s->rs_in.inputs_for(uint64_t(s->chunks + 1) * uint64_t(s->block))) - s->in_total;
       if (need < 1) need = 1;
@@ -946,7 +991,10 @@ int64_t rvcn_stream_output_bound(const rvcn_stream* s, int64_t n_in) {
   }
   const uint64_t n16 = s->rs_in.outputs_after(uint64_t(s->in_total) + uint64_t(n_in));
   const uint64_t chunks = n16 / uint64_t(s->block);
-  const uint64_t produced = s->rs_out.outputs_after(chunks * uint64_t(s->chunk));
+  const uint64_t old = uint64_t(s->chunks) * uint64_t(s->chunk) + uint64_t(s->kept_total) - uint64_t(s->cut_total);
+  // every opening adds at most `keep`, and there is at most one in two chunks (it needs a closed one before)
+  const uint64_t fresh = chunks - uint64_t(s->chunks), extra = s->keep ? (fresh + 1) / 2 * uint64_t(s->keep) : 0;
+  const uint64_t produced = s->rs_out.outputs_after(old + fresh * uint64_t(s->chunk) + extra);
   return int64_t(produced) - s->out_written;
 }
 
@@ -1063,6 +1111,23 @@ int rvcn_stream_set_noise(rvcn_stream* s, const rvcn_noise_config* c) {
     s->nz.lowpass = c->lowpass != 0;
     s->nz.gate = c->gate != 0;
     s->nz.level_match = c->level_match != 0;
+    return int(RVCN_OK);
+  });
+}
+
+int rvcn_stream_set_gate_keep(rvcn_stream* s, double sec) {
+  int ms = 0;
+  if (!s || !sec_to_ms(sec, 0, 500, &ms)) {
+    seterr("rvcn_stream_set_gate_keep: invalid argument (0..0.5 s, a multiple of 0.01 s)");
+    return RVCN_ERR_ARG;
+  }
+  if (ms > 0 && s->info.causal_hubert) {
+    seterr("rvcn_stream_set_gate_keep: not available with the causal HuBERT (it has already followed the closed chunk)");
+    return RVCN_ERR_UNSUPPORTED;
+  }
+  return guard(RVCN_ERR_RUNTIME, [&] {
+    if (ms > 0) s->prev_win.resize(size_t(s->window));
+    s->keep = ms * (s->info.model_sample_rate / 1000);
     return int(RVCN_OK);
   });
 }
