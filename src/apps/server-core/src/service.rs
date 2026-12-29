@@ -2318,10 +2318,15 @@ const SUMMARY_EVERY: Duration = Duration::from_secs(60);
 /// GPU での変換が続けてこの回数失敗したら止める。それまでは、失敗したブロックを無音にして続ける。
 const MAX_FAILED_IN_A_ROW: u32 = 3;
 
+/// ノイズゲートが開くときに一緒に出す、直前の音の長さ (秒)。増えた遅延は次の無音で戻す ([`take_back`])。
+const GATE_KEEP_SEC: f64 = 0.15;
+
 /// [`convert_or_silence`] が使うエンジンの操作 (テストでは、失敗を模擬するものに替える)。
 trait Convert {
-    /// `n_in` サンプルを渡したときに返る出力サンプル数。
+    /// `n_in` サンプルの入力と同じ長さの出力サンプル数 (直前の音の分は含めない)。
     fn expected(&self, n_in: usize) -> usize;
+    /// いま出力が入力より長い分 (サンプル数)。リセットで 0 に戻る。
+    fn owed(&self) -> usize;
     fn convert(&mut self, input: &[f32], out: &mut Vec<f32>) -> rvcn::Result<()>;
     fn reset(&mut self) -> rvcn::Result<()>;
     /// ノイズゲートで変換しなかったチャンクの数 (リセットで 0 に戻る)。
@@ -2330,7 +2335,11 @@ trait Convert {
 
 impl Convert for rvcn::Engine {
     fn expected(&self, n_in: usize) -> usize {
-        self.output_bound(n_in)
+        let (i, n) = (self.info(), n_in as u64);
+        ((n * u64::from(i.out_sample_rate)).div_ceil(u64::from(i.in_sample_rate))) as usize
+    }
+    fn owed(&self) -> usize {
+        rvcn::Engine::owed(self)
     }
     fn convert(&mut self, input: &[f32], out: &mut Vec<f32>) -> rvcn::Result<()> {
         out.extend_from_slice(self.process(input)?);
@@ -2344,22 +2353,39 @@ impl Convert for rvcn::Engine {
     }
 }
 
+/// エンジンの履歴を消す。そこまでに長くなった分は、すでに再生に回っていてエンジンは忘れるので、`owed` に移す。
+fn reset_keeping_owed(engine: &mut impl Convert, owed: &mut usize) -> rvcn::Result<()> {
+    *owed += engine.owed();
+    engine.reset()
+}
+
+/// `out` の終わりの無音を `owed` の分だけ縮める。0 のサンプルだけを取るので、音やフェードは削らない。1 サンプルは残す。
+fn take_back(out: &mut Vec<f32>, owed: &mut usize) {
+    let most = (*owed).min(out.len().saturating_sub(1));
+    let n = out.iter().rev().take(most).take_while(|v| **v == 0.0).count();
+    out.truncate(out.len() - n);
+    *owed -= n;
+}
+
 /// 1 ブロックを変換して `out` に入れる。GPU での実行時の失敗は、続けて [`MAX_FAILED_IN_A_ROW`] 回になるまでは、そのブロックを
 /// 同じ長さの無音にし、エンジンの履歴を消して続ける (Ok(Some(失敗の内容)))。Err のときは止める。
 /// `failed` は続けて失敗した回数。実際に変換できたときだけ 0 に戻す (ゲートで変換しなかったブロックは GPU を使っていない)。
+/// `owed` は、エンジンがリセットで忘れた分のうちまだ戻していない長さ。どちらのブロックも、終わりの無音をその分だけ縮める ([`take_back`])。
 fn convert_or_silence(
     engine: &mut impl Convert,
     gpu: bool,
     input: &[f32],
     out: &mut Vec<f32>,
     failed: &mut u32,
+    owed: &mut usize,
 ) -> Result<Option<String>, String> {
-    let (expected, gated) = (engine.expected(input.len()), engine.gated());
+    let (expected, gated, before) = (engine.expected(input.len()), engine.gated(), engine.owed());
     out.clear();
     let Err(e) = engine.convert(input, out) else {
         if engine.gated() == gated {
             *failed = 0;
         }
+        take_back(out, owed);
         return Ok(None);
     };
     out.clear(); // 失敗したブロックの音は使わない
@@ -2370,7 +2396,10 @@ fn convert_or_silence(
     engine
         .reset()
         .map_err(|r| format!("{e}; reset failed: {r}"))?;
+    // 失敗した呼び出しの中で変換できていた直前の音は、再生されずに消えた。だから呼び出し前の値を使う
+    *owed += before;
     out.resize(expected, 0.0);
+    take_back(out, owed);
     Ok(Some(e.to_string()))
 }
 
@@ -2405,6 +2434,8 @@ struct Worker {
     engine: Option<(EngineKey, rvcn::Engine)>,
     /// 変換が続けて失敗した回数。
     failed: u32,
+    /// 出力が入力より長いままの分のうち、エンジンがリセットで忘れた分 (出力レートのサンプル数)。無音から戻す。
+    owed: usize,
     io: Option<Io>,
     /// 素通し用 (入力レート → 出力レート)。素通しはエンジンを通らないので、ここだけ自前で変換する。
     pass: Option<Resampler>,
@@ -2460,6 +2491,7 @@ impl Worker {
             desired,
             engine: None,
             failed: 0,
+            owed: 0,
             io: None,
             pass: None,
             passthrough: false,
@@ -3300,7 +3332,7 @@ impl Worker {
             }
             drop(previous);
             match built {
-                Ok(engine) => {
+                Ok(mut engine) => {
                     if key.backend != "cpu" {
                         // この構築で作った / 読み込んだキャッシュ = いま使用中のもの
                         *self.shared.cache_in_use.lock().unwrap() =
@@ -3358,6 +3390,10 @@ impl Worker {
                             .unwrap_or_else(|| "none".into()),
                         es.description
                     );
+                    match engine.set_gate_keep(GATE_KEEP_SEC) {
+                        Ok(()) => log_info!("engine", "gate_keep_sec={GATE_KEEP_SEC} (with the noise gate on)"),
+                        Err(e) => log_info!("engine", "gate_keep off reason={:?}", e.message()),
+                    }
                     self.set_status(|s| s.engine = Some(es));
                     self.applied_pitch = d.model_settings.pitch_shift as f32;
                     self.applied_speaker = d.model_settings.speaker_id;
@@ -3396,6 +3432,7 @@ impl Worker {
                 Ok((io, in_dev, out_dev)) => {
                     self.set_status(|s| s.device_error = None);
                     self.io = Some(io);
+                    self.owed = 0; // 出力は空から始まる
                     self.io_fresh = true;
                     self.session = None;
                     if let Some((_, engine)) = self.engine.as_mut() {
@@ -3479,6 +3516,9 @@ impl Worker {
         let id = session.map(|s| s.0);
         let new_session = id != self.session;
         self.session = id;
+        if new_session && matches!(io.sink, Sink::Port) {
+            self.owed = 0; // 新しいクライアントの出力は空から始まる
+        }
         let Some((_, engine)) = self.engine.as_mut() else {
             return;
         };
@@ -3635,7 +3675,7 @@ impl Worker {
                     p.reset();
                 }
             } else if let Some((_, engine)) = self.engine.as_mut()
-                && let Err(e) = engine.reset()
+                && let Err(e) = reset_keeping_owed(engine, &mut self.owed)
             {
                 error = Some(e.to_string());
             }
@@ -3646,10 +3686,11 @@ impl Worker {
             if let Some(p) = self.pass.as_mut() {
                 p.process(&self.buf_in, &mut block);
             }
+            take_back(&mut block, &mut self.owed);
         } else if let Some((_, engine)) = self.engine.as_mut() {
             // 1 チャンク分を渡すので、1 チャンク分の出力が返る (周波数変換・SOLA・クロスフェードはエンジンの中)
             let gpu = self.desired.global.backend != "cpu";
-            let done = convert_or_silence(engine, gpu, &self.buf_in, &mut block, &mut self.failed);
+            let done = convert_or_silence(engine, gpu, &self.buf_in, &mut block, &mut self.failed, &mut self.owed);
             if let Ok(Some(e)) | Err(e) = &done {
                 log_error!(
                     "convert",
@@ -3857,6 +3898,7 @@ mod tests {
         reset_fails: bool,
         resets: usize,
         gated: u64,
+        owed: usize,
     }
 
     enum Step {
@@ -3872,6 +3914,9 @@ mod tests {
     impl Convert for Fake {
         fn expected(&self, n_in: usize) -> usize {
             n_in * 3
+        }
+        fn owed(&self) -> usize {
+            self.owed
         }
         fn convert(&mut self, input: &[f32], out: &mut Vec<f32>) -> rvcn::Result<()> {
             let step = self.plan.pop_front().unwrap();
@@ -3889,6 +3934,7 @@ mod tests {
         fn reset(&mut self) -> rvcn::Result<()> {
             self.resets += 1;
             self.gated = 0;
+            self.owed = 0;
             if self.reset_fails {
                 return Err(rvcn::Error::Runtime("no reset".into()));
             }
@@ -3904,7 +3950,7 @@ mod tests {
         let (input, mut failed, mut results) = ([0.9; 160], 0, Vec::new());
         while !engine.plan.is_empty() {
             let mut out = vec![0.7; 5]; // 前のブロックの残り
-            match convert_or_silence(engine, gpu, &input, &mut out, &mut failed) {
+            match convert_or_silence(engine, gpu, &input, &mut out, &mut failed, &mut 0) {
                 Ok(message) => {
                     assert_eq!(out.len(), 480);
                     assert!(out.iter().all(|v| *v == out[0]));
@@ -3981,5 +4027,217 @@ mod tests {
         assert_eq!(logged_error(&State::Running, &shown), None);
         assert_eq!(logged_error(&State::Running, &None), None);
         assert_eq!(logged_error(&State::Error, &shown), shown.as_deref());
+    }
+    /// 本物のエンジンの計算を、入力をそのまま返すバックエンド (rvcn_echo_backend.cpp) で動かしたときの結果。
+    struct Echo {
+        engine: rvcn::Engine,
+        chunk: usize,
+        /// 出力レート ÷ 16000。
+        times: usize,
+        failed: u32,
+        owed: usize,
+        input: Vec<f32>,
+        out: Vec<f32>,
+        /// ブロックごと: 出力の始まり、失敗したか。
+        blocks: Vec<(usize, bool)>,
+        stopped: bool,
+    }
+
+    /// `fails`: 失敗させる変換の番号。環境変数 RVCN_TEST_ECHO が無ければ None (そのバックエンドを入れたビルドでだけ動く)。
+    fn echo(fails: &str, chunk_sec: f64, times: usize) -> Option<Echo> {
+        std::env::var_os("RVCN_TEST_ECHO")?;
+        let mut engine = rvcn::Engine::new(&rvcn::Config {
+            backend: rvcn::Backend::Metal,
+            synth: fails.into(),
+            hubert: "none".into(),
+            in_sample_rate: Some(16000),
+            out_sample_rate: Some(16000 * times as u32),
+            chunk_sec,
+            context_sec: 1.0,
+            crossfade_sec: 0.05,
+            sola_sec: 0.01,
+            ..Default::default()
+        })
+        .unwrap();
+        let noise = rvcn::NoiseConfig {
+            gate_db: Some(-30.0),
+            ..Default::default()
+        };
+        engine.set_noise(&noise).unwrap();
+        engine.set_gate_keep(GATE_KEEP_SEC).unwrap();
+        let chunk = engine.info().chunk_in_samples;
+        Some(Echo {
+            engine,
+            chunk,
+            times,
+            failed: 0,
+            owed: 0,
+            input: Vec::new(),
+            out: Vec::new(),
+            blocks: Vec::new(),
+            stopped: false,
+        })
+    }
+
+    impl Echo {
+        /// 1 文字 = 1 ブロック: `w` 語 (大きい音)、`q` 静か (ゲートの下)、`p` 素通しにして戻す。どのサンプルも違う値にする。
+        fn play(&mut self, blocks: &str) -> &mut Self {
+            for kind in blocks.chars() {
+                let level = if kind == 'w' { 0.5 } else { 0.001 };
+                let at = self.input.len();
+                let input: Vec<f32> = (at..at + self.chunk)
+                    .map(|i| level * (0.5 + 0.5 * ((i * 7919) % 100_003) as f32 / 100_003.0))
+                    .collect();
+                self.input.extend_from_slice(&input);
+                let mut out = Vec::new();
+                let mut bad = false;
+                if kind == 'p' {
+                    // one_block と同じ順: 素通しのブロックを出し、戻すときに履歴を消す
+                    out.resize(self.chunk * self.times, 0.0);
+                    take_back(&mut out, &mut self.owed);
+                    reset_keeping_owed(&mut self.engine, &mut self.owed).unwrap();
+                } else {
+                    match convert_or_silence(&mut self.engine, true, &input, &mut out, &mut self.failed, &mut self.owed) {
+                        Ok(message) => bad = message.is_some(),
+                        Err(_) => {
+                            self.stopped = true;
+                            return self;
+                        }
+                    }
+                }
+                self.blocks.push((self.out.len(), bad));
+                self.out.extend_from_slice(&out);
+            }
+            self
+        }
+        /// 出力が入力より長い分 (サンプル数)。
+        fn longer(&self) -> i64 {
+            self.out.len() as i64 - (self.input.len() * self.times) as i64
+        }
+        fn block(&self, i: usize) -> &[f32] {
+            let end = self.blocks.get(i + 1).map_or(self.out.len(), |b| b.0);
+            &self.out[self.blocks[i].0..end]
+        }
+        /// 16 kHz のとき: 0 でない出力は入力のどれかのサンプルそのもの (フェードの中を除く) で、同じものは 2 度出ず、順番も入力のまま。
+        fn plays_once_in_order(&self) {
+            let place: std::collections::HashMap<u32, usize> =
+                self.input.iter().enumerate().map(|(i, v)| (v.to_bits(), i)).collect();
+            let at: Vec<Option<usize>> = self.out.iter().map(|v| place.get(&v.to_bits()).copied()).collect();
+            // 続きのサンプルが隣にあるものだけ (フェードの中の値は、たまたま別のサンプルと一致することがある)
+            let next = |i: usize| at[i].is_some_and(|p| at.get(i + 1) == Some(&Some(p + 1)));
+            let found: Vec<usize> = (1..at.len()).filter(|i| next(*i) || next(*i - 1)).filter_map(|i| at[i]).collect();
+            assert!(found.len() > self.chunk / 2, "{} samples found", found.len());
+            assert!(found.windows(2).all(|w| w[0] < w[1]));
+        }
+    }
+
+    const KEEP: i64 = (GATE_KEEP_SEC * 16000.0) as i64;
+
+    #[test]
+    fn kept_sound_is_taken_back_in_the_next_silence() {
+        let Some(mut e) = echo("", 0.5, 1) else { return };
+        // 最初のブロックは開いたまま始まる (1 回目の変換)。語のブロックが 2 回目 (直前の音) と 3 回目
+        assert_eq!(e.play("qqw").longer(), KEEP);
+        assert_eq!(e.play("w").longer(), KEEP);
+        assert_eq!(e.play("qq").longer(), 0);
+        e.plays_once_in_order();
+    }
+
+    #[test]
+    fn opening_that_fails_is_silent_and_counts_once() {
+        // 2 が直前の音、3 が開いたブロックの変換
+        for fails in ["2", "3"] {
+            let Some(mut e) = echo(fails, 0.5, 1) else { return };
+            e.play("qqw");
+            assert!(e.blocks[2].1 && e.failed == 1, "{fails}");
+            assert!(e.block(2).iter().all(|v| *v == 0.0), "{fails}");
+            assert_eq!((e.block(2).len(), e.longer()), (e.chunk, 0), "{fails}");
+            e.play("wwqqqwqq");
+            assert_eq!((e.failed, e.longer()), (0, 0), "{fails}");
+            e.plays_once_in_order();
+        }
+        // 開くたびに失敗: 3 回目で止まる (ゲートの間は数えない)
+        let Some(mut e) = echo("2 3 4", 0.5, 1) else { return };
+        assert!(!e.play("qqwqqwqq").stopped);
+        assert_eq!((e.failed, e.longer()), (2, 0));
+        assert!(e.play("w").stopped);
+    }
+
+    #[test]
+    fn failure_does_not_leave_a_lasting_delay() {
+        // 開いて 0.15 秒長くなったあとの失敗: 失敗したブロックの無音から戻す
+        let Some(mut e) = echo("4", 0.5, 1) else { return };
+        assert_eq!(e.play("qqw").longer(), KEEP);
+        assert_eq!(e.play("w").longer(), 0);
+        assert_eq!(e.block(3).len() as i64, e.chunk as i64 - KEEP);
+        assert_eq!(e.play("wqq").longer(), 0);
+        e.plays_once_in_order();
+        // 5 回: 開く (2 回の変換)、失敗、変換、静かに
+        let fails = "4 9 14 19 24";
+        for (chunk, times) in [(0.5, 1), (0.5, 3)] {
+            let Some(mut e) = echo(fails, chunk, times) else { return };
+            for _ in 0..5 {
+                e.play("qqwwwqqq");
+            }
+            assert!(!e.stopped && e.blocks.iter().filter(|b| b.1).count() == 5);
+            assert!(e.longer().abs() <= 5, "{} at {times}", e.longer());
+        }
+    }
+
+    #[test]
+    fn short_blocks_take_it_back_over_several() {
+        let Some(mut e) = echo("8", 0.08, 1) else { return };
+        e.play("qqqqqqqqwwwwww");
+        assert!(e.blocks.iter().any(|b| b.1));
+        e.play("qqqqqqqqqqqq");
+        assert_eq!((e.owed, e.longer()), (0, 0));
+        e.plays_once_in_order();
+    }
+
+    #[test]
+    fn pass_through_does_not_leave_a_lasting_delay() {
+        let Some(mut e) = echo("", 0.5, 1) else { return };
+        assert_eq!(e.play("qqw").longer(), KEEP);
+        e.play("p");
+        assert_eq!(e.owed as i64, KEEP);
+        assert_eq!(e.play("wqq").longer(), 0);
+        e.plays_once_in_order();
+    }
+
+    #[test]
+    fn engine_that_refuses_the_kept_sound_still_runs() {
+        let Some(mut e) = echo("", 0.5, 1) else { return };
+        e.engine.set_gate_keep(0.0).unwrap();
+        assert!(e.engine.set_gate_keep(0.6).is_err());
+        assert_eq!(e.play("qqww").longer(), 0);
+        e.plays_once_in_order();
+    }
+
+    #[test]
+    fn what_a_reset_forgets_is_taken_back() {
+        // 失敗したブロック: そのブロックの無音から戻す
+        let (mut out, mut failed, mut owed) = (Vec::new(), 0, 0);
+        let mut engine = fake([broken()]);
+        engine.owed = 100;
+        convert_or_silence(&mut engine, true, &[0.9; 160], &mut out, &mut failed, &mut owed).unwrap();
+        assert_eq!((out.len(), owed), (380, 0));
+        // 素通しから戻る: 音のあるブロックでは待ち、次の無音から戻す
+        let mut engine = fake([Step::Good, Step::Gated]);
+        engine.owed = 100;
+        reset_keeping_owed(&mut engine, &mut owed).unwrap();
+        for (len, left) in [(480, 100), (380, 0)] {
+            convert_or_silence(&mut engine, true, &[0.9; 160], &mut out, &mut failed, &mut owed).unwrap();
+            assert_eq!((out.len(), owed), (len, left));
+        }
+    }
+
+    #[test]
+    fn only_silence_is_taken_back() {
+        let (mut block, mut owed) = (vec![0.5, 0.0, 0.1, 0.0, 0.0], 9);
+        take_back(&mut block, &mut owed);
+        assert_eq!((block, owed), (vec![0.5, 0.0, 0.1], 7));
+        let (mut silent, mut owed) = (vec![0.0; 4], 9);
+        take_back(&mut silent, &mut owed);
+        assert_eq!((silent.len(), owed), (1, 6));
     }
 }

@@ -957,6 +957,21 @@ impl Engine {
         check(unsafe { sys::rvcn_stream_set_noise(self.raw.as_ptr(), &c) })
     }
 
+    /// ノイズゲートが開くとき、直前の閉じていたチャンクの終わりの最大 `sec` 秒 (0〜0.5、0 で無効。1 チャンクまで) も変換して出す。語の始まりの
+    /// 小さい音が欠けなくなる。出力はその分だけ長くなり、次に閉じたときの無音を短くして戻す ([`Engine::owed`])。
+    /// 因果的 HuBERT を使うエンジンでは [`Error::Unsupported`]。次のチャンクから有効。
+    pub fn set_gate_keep(&mut self, sec: f64) -> Result<()> {
+        // SAFETY: raw は有効。
+        check(unsafe { sys::rvcn_stream_set_gate_keep(self.raw.as_ptr(), sec) })
+    }
+
+    /// [`Engine::set_gate_keep`] によって、いま出力が入力より長い分 (出力レートのサンプル数)。[`Engine::reset`] で 0 に戻る
+    /// (続けて再生するなら、その分の無音は呼び出し側で縮める)。
+    pub fn owed(&self) -> usize {
+        // SAFETY: raw は有効。
+        unsafe { sys::rvcn_stream_owed(self.raw.as_ptr()) }.max(0) as usize
+    }
+
     pub fn noise_state(&self) -> NoiseState {
         let mut st = sys::rvcn_noise_state::default();
         // SAFETY: raw は有効。st は書き込み先。
