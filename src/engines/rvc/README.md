@@ -188,6 +188,7 @@ CPU バックエンドだけなら CMake でビルドできる。Metal バック
 | `rvcn_graph_check2` | 同じく HuBERT / RMVPE のグラフとパイプライン全体 (遅い) | `rvcn_graph_check2 --synth X.pth --hubert hubert_base.pt --rmvpe rmvpe.pt --wav in.wav` |
 | `rvcn_trt_optest` | TensorRT バックエンドの演算ごとの確認 (小さなグラフを CPU の参照実装と比べる)。`tools/build_trt.sh` でビルドする | `source tools/trt_env.sh; build-trt/rvcn_trt_optest [--fp16]` |
 | `rvcn_metal_optest.mm` | Metal バックエンドの演算ごとの確認。CMake のターゲットは無い (macOS で Objective-C++ (ARC) としてコンパイルする) | `rvcn_metal_optest [--fp16]` |
+| `rvcn_metal_error_check.mm` | GPU での実行が失敗したときに、Metal バックエンドがエラーを返すことの確認 (失敗は模擬する。モデルは要らない)。コンパイルの方法は `rvcn_metal_optest.mm` と同じ | `rvcn_metal_error_check` |
 
 ツールが共有するソース: `audio_in.hpp` (PCM16 モノラルの WAV と生の float32 の読み込み)、`op_cases.hpp` (演算ごとの確認に使う
 グラフ)、`alloc_counter.cpp` (ヒープ確保の回数を数える。glibc のみ)。

@@ -63,8 +63,8 @@ struct Options {
   bool native_norm = false;        // Norm with normalizationWithTensor instead of sub / div / mul / add
   bool nhwc = false;               // convolutions in NHWC (transposes around each one) instead of NCHW
   int opt_level = -1;              // MPSGraphOptimizationLevel0 / 1 when >= 0 (default of the framework otherwise)
-  // 0: a new MPSGraphTensorData from host memory for every run, results read back with readBytes
-  // 1: inputs are persistent shared MTLBuffers (the tensor data aliases them), results read back with readBytes
+  // 0: a new MPSGraphTensorData from host memory for every run
+  // 1: inputs are persistent shared MTLBuffers (the tensor data aliases them)
   int io = 1;
 };
 
@@ -481,7 +481,7 @@ class Engine {
   std::vector<size_t> in_elems;
   size_t out_elems = 0, n_nodes = 0;
   int n_gather_views = 0, n_native_gru = 0;
-  double ms_run = 0, ms_read = 0;  // last run(): runWithMTLCommandQueue (waits for the GPU), readBytes of the result
+  double ms_run = 0, ms_read = 0;  // last run(): the GPU and waiting for it, check and copy of the result
 
   Engine(Context& cx, const Graph& g, const Options& o, const std::string& nm) : name(nm), cx_(cx), io_(o.io) {
     @autoreleasepool {
@@ -527,6 +527,9 @@ class Engine {
         [data_ addObject:[[MPSGraphTensorData alloc] initWithMTLBuffer:b shape:s dataType:MPSDataTypeFloat32]];
       }
       out_.resize(out_elems);
+      out_buf_ = [cx.dev newBufferWithLength:out_elems * 4 options:MTLResourceStorageModeShared];
+      if (!out_buf_) throw std::runtime_error("metal: newBufferWithLength failed");
+      results_ = @[ [[MPSGraphTensorData alloc] initWithMTLBuffer:out_buf_ shape:GraphBuilder::shape4(g.outs.at(0).sz) dataType:MPSDataTypeFloat32] ];
     }
   }
   // host pointer of runtime input i (shared memory: writing here is the upload)
@@ -534,37 +537,39 @@ class Engine {
   void upload(int i, const float* p) { std::memcpy(in_host(i), p, in_elems[size_t(i)] * 4); }
   void zero_input(int i) { std::memset(in_host(i), 0, in_elems[size_t(i)] * 4); }
   float* out_host() { return out_.data(); }
-  // runs the graph and waits for it; the output is in out_host() afterwards
+  // runs the graph and waits for it; the output is in out_host() afterwards.  Throws when the run failed:
+  // runWithMTLCommandQueue has no way to report that, so every run goes through the completion handler
   void run() {
-    @autoreleasepool {
-      const double t0 = wall_ms();
-      NSArray<MPSGraphTensorData*>* res = [exe_ runWithMTLCommandQueue:cx_.queue inputsArray:inputs() resultsArray:nil executionDescriptor:nil];
-      const double t1 = wall_ms();
-      fetch(res);
-      ms_run = t1 - t0;
-      ms_read = wall_ms() - t1;
-    }
+    const double t0 = wall_ms();
+    run_async();
+    wait();
+    ms_run = wall_ms() - t0 - ms_read;
   }
   // start without waiting; wait() blocks until the output is in out_host()
   void run_async() {
     @autoreleasepool {
+      drain();
       if (!sem_) sem_ = dispatch_semaphore_create(0);
+      async_error_.clear();
       MPSGraphExecutableExecutionDescriptor* ed = [MPSGraphExecutableExecutionDescriptor new];
       dispatch_semaphore_t sem = sem_;
       Engine* self = this;
-      ed.completionHandler = ^(NSArray<MPSGraphTensorData*>* results, NSError* error) {
-        if (error) self->async_error_ = std::string([[error localizedDescription] UTF8String]);
-        else self->fetch(results);
+      ed.completionHandler = ^(NSArray<MPSGraphTensorData*>*, NSError* error) {
+        self->finish(error);
         dispatch_semaphore_signal(sem);
       };
       ed.waitUntilCompleted = NO;
-      [exe_ runAsyncWithMTLCommandQueue:cx_.queue inputsArray:inputs() resultsArray:nil executionDescriptor:ed];
+      auto* mark = static_cast<uint32_t*>([out_buf_ contents]);
+      std::fill(mark, mark + out_elems, kNotWritten);
+      [exe_ runAsyncWithMTLCommandQueue:cx_.queue inputsArray:inputs() resultsArray:results_ executionDescriptor:ed];
+      in_flight_ = true;  // only once it has started: otherwise nothing would ever signal
     }
   }
   void wait() {
-    dispatch_semaphore_wait(sem_, DISPATCH_TIME_FOREVER);
-    if (!async_error_.empty()) throw std::runtime_error("metal: asynchronous run of " + name + " failed: " + async_error_);
+    drain();
+    if (!async_error_.empty()) throw std::runtime_error("metal: run of " + name + " failed: " + async_error_);
   }
+  ~Engine() { drain(); }
 
  private:
   Context& cx_;
@@ -574,10 +579,34 @@ class Engine {
   NSMutableArray<NSArray<NSNumber*>*>* shapes_ = nil;
   NSMutableArray<id<MTLBuffer>>* bufs_ = nil;
   NSMutableArray<MPSGraphTensorData*>* data_ = nil;
+  static constexpr uint32_t kNotWritten = 0x7fc0dead;  // a NaN that no computation gives
+  id<MTLBuffer> out_buf_ = nil;
+  NSArray<MPSGraphTensorData*>* results_ = nil;  // aliases out_buf_
   std::vector<float> out_;
   dispatch_semaphore_t sem_ = nil;
   std::string async_error_;
+  bool in_flight_ = false;
 
+  // a run that was started writes into this object: wait for it before the next one and before the end
+  void drain() {
+    if (!in_flight_) return;
+    dispatch_semaphore_wait(sem_, DISPATCH_TIME_FOREVER);
+    in_flight_ = false;
+  }
+  // Called on a thread of the framework.  The error is not guaranteed to be there after a failure, so the result is
+  // checked too: a value that still has the mark was never written.
+  void finish(NSError* error) {
+    if (error) {
+      const char* text = [[error localizedDescription] UTF8String];
+      async_error_ = text && *text ? text : "unknown error";
+      return;
+    }
+    const double t0 = wall_ms();
+    const auto* got = static_cast<const uint32_t*>([out_buf_ contents]);
+    if (std::find(got, got + out_elems, kNotWritten) != got + out_elems) async_error_ = "the result was not written";
+    else std::memcpy(out_.data(), got, out_elems * 4);
+    ms_read = wall_ms() - t0;
+  }
   NSArray<MPSGraphTensorData*>* inputs() {
     NSMutableArray<MPSGraphTensorData*>* a = [NSMutableArray arrayWithCapacity:order_.size()];
     for (int i : order_) {
@@ -589,10 +618,6 @@ class Engine {
       }
     }
     return a;
-  }
-  void fetch(NSArray<MPSGraphTensorData*>* res) {
-    if (res.count != 1) throw std::runtime_error("metal: " + name + " returned " + std::to_string(res.count) + " results");
-    [[res[0] mpsndarray] readBytes:out_.data() strideBytes:nil];
   }
 };
 
