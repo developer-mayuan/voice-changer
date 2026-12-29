@@ -3693,7 +3693,7 @@ impl Worker {
             let done = convert_or_silence(engine, gpu, &self.buf_in, &mut block, &mut self.failed, &mut self.owed);
             if let Ok(Some(e)) | Err(e) = &done {
                 log_error!(
-                    "convert",
+                    "engine", // "convert" は状態の変化 (started / stopped) だけに使う
                     "a block failed block={} in_a_row={} message={e:?}",
                     self.perf.blocks,
                     self.failed
