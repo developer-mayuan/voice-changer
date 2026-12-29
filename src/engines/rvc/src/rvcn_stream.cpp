@@ -965,8 +965,7 @@ int rvcn_stream_flush(rvcn_stream* s, float* out, int32_t cap, int32_t* n_out) {
     const int64_t target = (s->in_total * i.out_sample_rate + i.in_sample_rate - 1) / i.in_sample_rate +
                            int64_t(std::ceil(i.latency_sec * i.out_sample_rate - 1e-9));
     // (what is owed comes on top: it is output without input of its own)
-    const auto owed = [&] { return (int64_t(s->owed) * i.out_sample_rate + i.model_sample_rate - 1) / i.model_sample_rate; };
-    while (!s->flushed && s->in_total > 0 && s->out_produced < target + owed()) {
+    while (!s->flushed && s->in_total > 0 && s->out_produced < target + rvcn_stream_owed(s)) {
       // zeros up to the end of the current chunk
       int64_t need = int64_t(s->rs_in.inputs_for(uint64_t(s->chunks + 1) * uint64_t(s->block))) - s->in_total;
       if (need < 1) need = 1;
@@ -1130,6 +1129,11 @@ int rvcn_stream_set_gate_keep(rvcn_stream* s, double sec) {
     s->keep = ms * (s->info.model_sample_rate / 1000);
     return int(RVCN_OK);
   });
+}
+
+int64_t rvcn_stream_owed(const rvcn_stream* s) {
+  if (!s) return 0;
+  return (int64_t(s->owed) * s->info.out_sample_rate + s->info.model_sample_rate - 1) / s->info.model_sample_rate;
 }
 
 int rvcn_stream_get_noise_state(const rvcn_stream* s, rvcn_noise_state* st) {

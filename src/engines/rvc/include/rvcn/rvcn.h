@@ -349,6 +349,9 @@ RVCN_API int rvcn_stream_set_noise(rvcn_stream* s, const rvcn_noise_config* cfg)
  * conversions; rvcn_stream_get_times gives the sum of both, rvcn_stream_resample_ms leaves the kept part out.
  * RVCN_ERR_UNSUPPORTED with the causal HuBERT of lite mode 2.  Live: takes effect with the next chunk. */
 RVCN_API int rvcn_stream_set_gate_keep(rvcn_stream* s, double sec);
+/* How much longer the output is right now because of it, in samples at out_sample_rate (0 with NULL).  rvcn_stream_reset
+ * forgets it: a caller that goes on playing after a reset has to take that much silence back itself. */
+RVCN_API int64_t rvcn_stream_owed(const rvcn_stream* s);
 RVCN_API int rvcn_stream_get_noise_state(const rvcn_stream* s, rvcn_noise_state* st);
 
 /* Checks an index file without loading the vectors (type, dimension, list table against the file size). */

@@ -241,6 +241,8 @@ pub struct rvcn_noise_state {
 unsafe extern "C" {
     pub fn rvcn_noise_config_init(cfg: *mut rvcn_noise_config);
     pub fn rvcn_stream_set_noise(s: *mut rvcn_stream, cfg: *const rvcn_noise_config) -> i32;
+    pub fn rvcn_stream_set_gate_keep(s: *mut rvcn_stream, sec: f64) -> i32;
+    pub fn rvcn_stream_owed(s: *const rvcn_stream) -> i64;
     pub fn rvcn_stream_get_noise_state(s: *const rvcn_stream, st: *mut rvcn_noise_state) -> i32;
 }
 

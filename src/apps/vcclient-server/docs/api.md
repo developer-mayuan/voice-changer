@@ -191,7 +191,7 @@ SOLA、index 検索) はコア API の中で行われ、設定項目の名前と
 | `noise_filter` | false | フィルタ: 変換の前の入力に、ハイパスとローパスを掛ける | immediate |
 | `highpass_hz` | 100 | 20〜1000。ハイパスの遮断周波数 (Hz) | immediate |
 | `lowpass_hz` | 8000 | 1000〜8000。ローパスの遮断周波数 (Hz)。8000 ではローパスを掛けない | immediate |
-| `noise_gate` | false | ノイズゲート: 入力の音量がしきい値より小さい間は、変換せずに無音を出す | immediate |
+| `noise_gate` | false | ノイズゲート: 入力の音量がしきい値より小さい間は、変換せずに無音を出す。開くときは、直前の最大 0.15 秒 (1 チャンクまで) も変換して出す (語の始まりの小さい音が欠けないように。増えた遅延は次の無音で戻す。軽量化モード 2 の因果的 HuBERT では出さない) | immediate |
 | `noise_gate_db` | −60 | −100〜0。ノイズゲートのしきい値 (dBFS)。`status.noise.level_db` と比べる | immediate |
 | `level_match` | false | 音量調整: 出力の音量を入力の音量に合わせる | immediate |
 | `level_match_rate` | 0 | 0〜1。音量調整で、モデルが出した音量を残す割合 (公式 RVC の rms_mix_rate)。0 で入力の音量どおり、1 で変化なし | immediate |
