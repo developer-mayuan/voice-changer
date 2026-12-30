@@ -464,7 +464,7 @@ TensorRT ならキャッシュの有無) での前回の実績 (`<data-dir>/buil
 
 ### 変換
 
-- `POST /api/v1/start` — 選択中のモデルで開始 (モデル未選択は 409)。`POST /api/v1/stop` — 停止 (デバイスを放す。エンジンは保持)。
+- `POST /api/v1/start` — 選択中のモデルで開始 (モデル未選択は 409)。`POST /api/v1/stop` — 停止 (デバイスを放す。エンジンは保持し、メモリに残っている音声は 0 で上書きする)。
 - `GET /api/v1/status` → `Status`:
 
 ```json

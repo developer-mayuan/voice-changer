@@ -94,6 +94,12 @@ target_compile_definitions(rvcn_gate_keep_check PRIVATE RVCN_WITH_METAL)
 target_include_directories(rvcn_gate_keep_check PRIVATE src)
 target_link_libraries(rvcn_gate_keep_check PRIVATE rvcn ${CMAKE_DL_LIBS})
 
+# No audio stays in the stream after rvcn_stream_clear_audio (the check includes src/rvcn_stream.cpp to look into it)
+add_executable(rvcn_clear_audio_check tools/rvcn_clear_audio_check.cpp src/rvcn_c.cpp)
+target_compile_definitions(rvcn_clear_audio_check PRIVATE RVCN_WITH_METAL)
+target_include_directories(rvcn_clear_audio_check PRIVATE src)
+target_link_libraries(rvcn_clear_audio_check PRIVATE rvcn ${CMAKE_DL_LIBS})
+
 # Graphs of the GPU backends (include/rvcn/dml) evaluated by the CPU reference interpreter: no GPU needed
 add_executable(rvcn_graph_check tools/rvcn_graph_check.cpp tools/alloc_counter.cpp)
 target_link_libraries(rvcn_graph_check PRIVATE rvcn)

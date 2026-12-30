@@ -19,6 +19,25 @@
 
 namespace rvcn {
 
+// Overwrites audio with zeros, in all the memory of the vector: behind its end there may be older audio.  volatile: the
+// compiler has to keep the writes even if the memory is freed right after.
+inline void overwrite(std::vector<float>& v) {
+  const size_t n = v.size();
+  v.resize(v.capacity());
+  volatile float* p = v.data();
+  for (size_t i = 0; i < v.size(); ++i) p[i] = 0.f;
+  v.resize(n);
+}
+
+// True if overwrite() has nothing left to do (for a check).
+inline bool all_silent(const std::vector<float>& v) {
+  std::vector<float> all(v.capacity());
+  if (!all.empty()) std::memcpy(all.data(), static_cast<const void*>(v.data()), sizeof(float) * all.size());
+  for (float x : all)
+    if (x != 0.f) return false;
+  return true;
+}
+
 struct ResampleQuality {
   int zeros = 32;         // zero crossings of the sinc on each side (at the lower of the two rates)
   double beta = 10.0;     // Kaiser window parameter
@@ -101,6 +120,14 @@ class Resampler {
     pos_ = 0;
     phase_ = 0;
   }
+
+  // reset() for good: overwrites all the memory of the history, what lies behind its end included.
+  void clear_audio() {
+    overwrite(hist_);
+    reset();
+  }
+
+  bool silent() const { return all_silent(hist_); }
 
   // Makes room so that calls with up to n input samples do not allocate.
   void reserve(size_t n) { hist_.reserve((taps_ > 0 ? taps_ - 1 : 0) + n + 1); }

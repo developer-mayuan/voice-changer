@@ -8,6 +8,45 @@ use std::{
     },
 };
 
+/// 音声を 0 で上書きする。volatile なので、すぐあとで解放するメモリへの書き込みも省かれない。
+pub fn overwrite(samples: &mut [f32]) {
+    for v in samples {
+        // SAFETY: 有効な参照への書き込み。
+        unsafe { std::ptr::write_volatile(v, 0.0) };
+    }
+}
+
+/// 確保してある分をすべて 0 で上書きして、空にする。
+pub fn overwrite_all(buffer: &mut Vec<f32>) {
+    buffer.resize(buffer.capacity(), 0.0);
+    overwrite(buffer);
+    buffer.clear();
+}
+
+/// 音声の作業バッファ。捨てるときに 0 で上書きする。
+pub struct Scratch(Vec<f32>);
+impl Scratch {
+    pub fn new(len: usize) -> Self {
+        Self(vec![0.0; len])
+    }
+}
+impl std::ops::Deref for Scratch {
+    type Target = [f32];
+    fn deref(&self) -> &[f32] {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for Scratch {
+    fn deref_mut(&mut self) -> &mut [f32] {
+        &mut self.0
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        overwrite_all(&mut self.0);
+    }
+}
+
 struct Shared {
     buf: Box<[UnsafeCell<f32>]>,
     mask: usize,
@@ -19,6 +58,14 @@ struct Shared {
 // SAFETY: 生産者は [write, read + cap) の区間、消費者は [read, write) の区間だけに触れる。
 unsafe impl Sync for Shared {}
 unsafe impl Send for Shared {}
+/// 再生し終わった音もバッファには残っているので、両側が手放したときに全体を上書きする。
+impl Drop for Shared {
+    fn drop(&mut self) {
+        for v in &mut self.buf {
+            overwrite(std::slice::from_mut(v.get_mut()));
+        }
+    }
+}
 
 pub struct Producer(Arc<Shared>);
 pub struct Consumer(Arc<Shared>);
@@ -85,5 +132,21 @@ impl Consumer {
         let read = s.read.load(Ordering::Relaxed);
         s.read.store(read.wrapping_add(n), Ordering::Release);
         n
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overwriting_takes_all_that_is_reserved() {
+        let mut buffer = vec![0.5; 100];
+        buffer.truncate(10);
+        overwrite_all(&mut buffer);
+        assert!(buffer.is_empty() && buffer.capacity() >= 100);
+        // SAFETY: overwrite_all が確保してある分すべてに書いている。
+        unsafe { buffer.set_len(100) };
+        assert!(buffer.iter().all(|v| *v == 0.0));
     }
 }

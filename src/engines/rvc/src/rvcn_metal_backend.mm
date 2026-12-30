@@ -27,6 +27,12 @@ struct MetalBackend {
   std::unique_ptr<metal::MetalSingle> ube;
   int speaker = 0;
   ~MetalBackend() {
+    try {
+      clear_index_buffers();
+      if (sp) sp->clear_audio();
+      if (gp) gp->clear_audio();
+    } catch (...) {  // out of memory
+    }
     sbe.reset();  // engines before the pipelines and the device they refer to
     ube.reset();
     gp.reset();
@@ -40,6 +46,14 @@ struct MetalBackend {
   void reset() {
     if (sp) ube->reset_state();
     else gp->reset();
+    clear_index_buffers();
+  }
+  // Only written while the index is in use: silence would not reach them after the index is turned off.
+  void clear_index_buffers() {
+    if (sbe) overwrite(sbe->phone_buf_);
+    if (ube) overwrite(ube->phone_buf_);
+    if (sp) sp->mixer.clear_audio();
+    if (gp) gp->mixer.clear_audio();
   }
 };
 

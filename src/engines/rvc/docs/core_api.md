@@ -226,6 +226,7 @@
 | `rvcn_stream_output_bound(s, n_in)` | `engine.output_bound(n_in)` | いま `n_in` サンプル渡すと受け取れる出力サンプル数 (保持中の分を含む) |
 | `rvcn_stream_get_position(s, &pos)` | `engine.position()` | 入出力のサンプル数、保持量、入力と出力の対応 (6 節) |
 | `rvcn_stream_reset(s)` | `engine.reset()` | 過去の音声に依存する状態をすべて消す (設定は残る) |
+| `rvcn_stream_clear_audio(s)` | `engine.clear_audio()` | `reset` に加えて、ストリームとバックエンドのバッファに残っている音声を 0 で上書きする (停止したとき用。変換 1 回分の時間がかかる。失敗したらストリームを捨てる)。バッファが大きくなったときに手放したメモリと、GPU のライブラリが内部に持つ分は対象外 |
 | `rvcn_stream_set_sample_rates(s, in, out)` | `engine.set_sample_rates(in, out)` | 入出力レートの変更 (0 / `None` = 既定)。状態を消す |
 | `rvcn_stream_set_pitch_shift(s, semitones)` | `engine.set_pitch_shift(st)` | 即時 |
 | `rvcn_stream_set_speaker_id(s, id)` | `engine.set_speaker_id(id)` | 即時 (CPU)。GPU は `RVCN_ERR_UNSUPPORTED` |

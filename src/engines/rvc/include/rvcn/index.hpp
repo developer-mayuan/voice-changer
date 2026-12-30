@@ -42,6 +42,7 @@
 #include <string>
 #include <vector>
 #include "core.hpp"
+#include "resample.hpp"  // overwrite()
 
 namespace rvcn {
 
@@ -516,6 +517,12 @@ class IndexMixer {
     }
     queries_last = nq;
     ms_last = now_ms() - t0;
+  }
+
+  // Overwrites what the calls left in memory, made from the audio.
+  void clear_audio() {
+    overwrite(q_);
+    overwrite(mix_);
   }
 
   const FeatureIndex::Hit* last_hits() const { return hits_.data(); }

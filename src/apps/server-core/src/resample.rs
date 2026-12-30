@@ -152,6 +152,15 @@ impl Resampler {
     }
 }
 
+impl Drop for Resampler {
+    fn drop(&mut self) {
+        self.hist.resize(self.hist.capacity(), 0.0);
+        let (a, b) = self.hist.as_mut_slices();
+        crate::ring::overwrite(a);
+        crate::ring::overwrite(b);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
