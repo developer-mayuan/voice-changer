@@ -11,7 +11,7 @@
 //! - **排他モード** (Windows): 主の入力 / 出力は、指定があれば WASAPI の排他モードで開く ([`crate::wasapi_exclusive`])。
 //!   開けなかったときは共有モードへ切り替えず、理由を返す (遅延が変わるので、利用者が自分で選ぶ)。
 //! コールバック側 (Capture / Render) は確保もロックもしない。
-use crate::ring::{Consumer, Producer};
+use crate::ring::{Consumer, Producer, Scratch};
 pub use crate::wasapi_exclusive::ExclusiveInfo;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::{
@@ -574,7 +574,7 @@ fn build_input<T: Pcm>(
     shared: Arc<AudioShared>,
 ) -> Result<cpal::Stream, cpal::Error> {
     let channels = config.channels.max(1) as usize;
-    let mut scratch = vec![0f32; SCRATCH_FRAMES];
+    let mut scratch = Scratch::new(SCRATCH_FRAMES);
     let errors = stream_error(&shared, "入力");
     device.build_input_stream(
         config,
@@ -613,7 +613,7 @@ fn build_output<T: Pcm>(
     shared: Arc<AudioShared>,
 ) -> Result<cpal::Stream, cpal::Error> {
     let channels = config.channels.max(1) as usize;
-    let mut scratch = vec![0f32; SCRATCH_FRAMES];
+    let mut scratch = Scratch::new(SCRATCH_FRAMES);
     let errors = stream_error(&shared, "出力");
     let rate = config.sample_rate.max(1) as f64;
     let mut pace: Option<(std::time::Instant, u64)> = None;

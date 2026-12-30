@@ -233,6 +233,14 @@ class DmlPipeline {
     ms_cpu_synth = t4 - t3;
   }
 
+  // Before the pipeline is freed: overwrites what the calls left in its memory (the mel spectrogram with that of silence).
+  void clear_audio() {
+    for (std::vector<float>* v : {&sal_, &cache_pitchf_, &pitchf_}) overwrite(*v);
+    for (std::vector<float>& v : stage_) overwrite(v);
+    mixer.clear_audio();
+    if (has_f0) rmvpe_->compute_mel(std::vector<float>(size_t(f0_samples)).data());
+  }
+
  private:
   ThreadPool* pool_ = nullptr;
   std::unique_ptr<Rmvpe> rmvpe_;
@@ -669,6 +677,13 @@ class DmlSinglePipeline {
     ms_cpu = now_ms() - t0;
     be.run(ptrs_.data(), all_.data());
     std::memcpy(out, all_.data(), sizeof(float) * size_t(out_samples));
+  }
+
+  // Before the pipeline is freed: overwrites what the calls left in its memory (the mel spectrogram with that of silence).
+  void clear_audio() {
+    overwrite(all_);
+    mixer.clear_audio();
+    if (has_f0) rmvpe_->compute_mel(std::vector<float>(size_t(f0_samples)).data());
   }
 
  private:

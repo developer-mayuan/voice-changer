@@ -286,6 +286,11 @@ RVCN_API int rvcn_stream_get_position(const rvcn_stream* s, rvcn_stream_position
 /* Clears everything that depends on past audio: buffered input, pending output, both converters, the window, the F0
  * history, the crossfade tail and the counters (use when the input source changes).  Settings are kept. */
 RVCN_API int rvcn_stream_reset(rvcn_stream* s);
+/* rvcn_stream_reset that also overwrites the audio in the buffers of the stream and of the backend (reset leaves some of
+ * it there until new audio replaces it).  Takes as long as one conversion: for the end of a recording, not for the audio
+ * thread.  On an error, destroy the stream: that overwrites its buffers too.  Not covered: memory that a buffer left
+ * when it grew, and what a GPU library keeps for itself. */
+RVCN_API int rvcn_stream_clear_audio(rvcn_stream* s);
 /* Changes the input / output rate (0 = default, as in the config) and resets the stream as rvcn_stream_reset does.
  * The model is not rebuilt.  Not for the audio thread: it allocates the filter tables. */
 RVCN_API int rvcn_stream_set_sample_rates(rvcn_stream* s, int32_t in_sample_rate, int32_t out_sample_rate);

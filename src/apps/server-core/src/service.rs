@@ -2290,6 +2290,11 @@ struct Monitor {
     buf: Vec<f32>,
     overruns: u64,
 }
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        ring::overwrite_all(&mut self.buf);
+    }
+}
 
 /// 変換スレッドがログのために覚えておくもの (前回書いた状態と、連発を間引くための窓)。
 struct WorkerLog {
@@ -2505,6 +2510,8 @@ struct Worker {
     engine: Option<(EngineKey, rvcn::Engine)>,
     /// 変換が続けて失敗した回数。
     failed: u32,
+    /// 入力を取り込んだ (停止したら、作業バッファとエンジンに残った音を上書きする)。
+    heard: bool,
     /// 出力が入力より長いままの分のうち、エンジンがリセットで忘れた分 (出力レートのサンプル数)。無音から戻す。
     owed: usize,
     io: Option<Io>,
@@ -2563,6 +2570,7 @@ impl Worker {
             desired,
             engine: None,
             failed: 0,
+            heard: false,
             owed: 0,
             io: None,
             pass: None,
@@ -3045,9 +3053,31 @@ impl Worker {
         });
     }
 
+    /// 変換を終えたあと、マイクの音と変換した音が残っている作業バッファとエンジンの中を 0 で上書きする (リングとコールバックのバッファは、
+    /// デバイスを放すときに上書きされる)。直前の変換が失敗していたか、上書きの途中で失敗したら、エンジンは捨てる (捨てるときにも上書きする)。
+    fn clear_audio(&mut self) {
+        self.heard = false;
+        self.sync_monitor(); // 主の経路はもう放してあるので、モニターのデバイスも閉じる
+        self.pass = None;
+        ring::overwrite_all(&mut self.buf_in);
+        ring::overwrite_all(&mut self.buf_out);
+        let Some((_, engine)) = self.engine.as_mut() else {
+            return;
+        };
+        if self.failed == 0 {
+            let Err(e) = engine.clear_audio() else {
+                return;
+            };
+            log_warn!("engine", "clearing the audio failed, the engine is dropped message={:?}", e.message());
+        }
+        self.engine = None;
+        self.set_status(|s| s.engine = None);
+    }
+
     fn fail(&mut self, message: String) {
         self.io = None;
         self.engine = None;
+        self.clear_audio();
         // 失敗したら止める (同じ失敗を繰り返さない)。望む状態も書き換える。
         {
             let mut d = self.shared.desired.lock().unwrap();
@@ -3288,7 +3318,6 @@ impl Worker {
         let Some(model) = d.model.clone().filter(|_| d.running) else {
             // 停止: デバイスを放す。エンジンはモデルと構成が同じなら次の開始で使い回す。
             self.io = None;
-            self.failed = 0;
             if d.model.is_none() || d.engine_epoch != self.engine_epoch {
                 self.engine = None;
                 self.engine_epoch = d.engine_epoch;
@@ -3305,6 +3334,11 @@ impl Worker {
                     s.engine = None;
                 }
             });
+            // デバイスを放し、停止と表示してから: 上書きには変換 1 回分の時間がかかる
+            if self.heard {
+                self.clear_audio();
+            }
+            self.failed = 0;
             self.mark_applied(generation);
             return;
         };
@@ -3714,6 +3748,7 @@ impl Worker {
         let Some(meta) = self.read_block() else {
             return;
         };
+        self.heard = true;
         let t0 = Instant::now();
         let s = &self.desired.global;
         let (in_gain, out_gain, passthrough, chunk_ms) = (
@@ -3892,7 +3927,7 @@ impl Worker {
                 .as_ref()
                 .and_then(|m| m.audio.stream_error.lock().unwrap().take())
             {
-                self.monitor_failed = self.monitor.take().map(|m| m.name);
+                self.monitor_failed = self.monitor.take().map(|m| m.name.clone());
                 self.set_status(|s| {
                     s.monitor_device = None;
                     s.monitor_warning = Some(format!("monitor: {e}"));
@@ -3955,6 +3990,70 @@ mod tests {
             "original"
         );
         assert!(!uses_causal_hubert("lite1", "cpu", "contentvec"));
+    }
+
+    /// 停止したら、取り込んだ音を上書きする: 作業バッファは空になり、エンジンは無音を 1 回変換する。
+    /// `fails` の 2 回目の変換がその無音なので、それが失敗したらエンジンは残らない。
+    #[test]
+    fn stop_overwrites_the_audio() {
+        if std::env::var_os("RVCN_TEST_ECHO").is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("server-core-stop-{}", std::process::id()));
+        let core = ServerCore::new(ServerCoreOptions {
+            data_dir: dir.clone(),
+            hubert: dir.join("none"),
+            rmvpe: dir.join("none"),
+            causal_hubert: None,
+            cache_dir: None,
+            device_rate: 48_000,
+            device_period_ms: 10,
+            thread_priority: Default::default(),
+            process_priority: Default::default(),
+            shared: SharedOptions {
+                hubert_explicit: true,
+                rmvpe_explicit: true,
+                ..Default::default()
+            },
+            all_audio_devices: false,
+        })
+        .unwrap();
+        core.shared.desired.lock().unwrap().model = Some("echo".into());
+        let port = &core.shared.port;
+        let session = port.attach(16_000, 16_000, Box::new(|_| true)).unwrap();
+        // (失敗させる変換, 変換が続けて失敗した回数, 停止のあとエンジンが残るか)
+        for (fails, failed, kept) in [("", 0, true), ("2", 0, false), ("3", 0, true), ("", 1, false)] {
+            let mut worker = Worker::new(core.shared.clone());
+            let key = worker.engine_key(&worker.desired, "echo");
+            let engine = echo(fails, f64::from(key.chunk_ms) / 1000.0, 1).unwrap().engine;
+            let input: Vec<f32> = (1..=16 * key.chunk_ms).map(|i| (i as f32 / 9.0).sin() / 2.0).collect();
+            worker.engine = Some((key, engine));
+            worker.io = Some(Io {
+                route: Route::default(),
+                source: Source::Port,
+                sink: Sink::Port,
+                audio: Arc::new(AudioShared::new(0.0)),
+                model_rate: 16_000,
+                in_rate: 0,
+                out_rate: 0,
+                in_exclusive: None,
+                out_exclusive: None,
+            });
+            worker.sync_rates();
+            port.push(session, &input);
+            worker.one_block();
+            assert!(worker.heard && !worker.buf_in.is_empty() && !worker.buf_out.is_empty());
+            worker.failed = failed;
+            worker.reconcile();
+            assert!(worker.io.is_none() && !worker.heard);
+            assert!(worker.buf_in.is_empty() && worker.buf_out.is_empty());
+            assert_eq!(worker.engine.is_some(), kept, "{fails:?} {failed}");
+            // もう一度停止しても、変換はしない (`fails` の 3 回目は起きない)
+            worker.reconcile();
+            assert_eq!(worker.engine.is_some(), kept, "{fails:?} {failed}");
+        }
+        drop(core);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// 変換の失敗を模擬するエンジン。1 ブロックごとに 1 つずつ `plan` のとおりに振る舞う。

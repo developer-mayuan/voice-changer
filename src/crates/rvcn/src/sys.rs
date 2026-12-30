@@ -198,6 +198,7 @@ unsafe extern "C" {
     pub fn rvcn_stream_output_bound(s: *const rvcn_stream, n_in: i64) -> i64;
     pub fn rvcn_stream_get_position(s: *const rvcn_stream, pos: *mut rvcn_stream_position) -> i32;
     pub fn rvcn_stream_reset(s: *mut rvcn_stream) -> i32;
+    pub fn rvcn_stream_clear_audio(s: *mut rvcn_stream) -> i32;
     pub fn rvcn_stream_set_sample_rates(
         s: *mut rvcn_stream,
         in_sample_rate: i32,

@@ -354,7 +354,14 @@ struct rvcn_stream {
   float level_db = -120.f;
   double env_in = 0, env_out = 0, gain = 1;  // level match: smoothed powers, the gain at the end of the last piece
   bool env_fresh = true;
+  // Overwrites every place of the stream that holds audio.
+  void clear_audio() {
+    for (std::vector<float>* v : {&win, &model_out, &carry, &tmp16, &blk, &conv, &oq, &prev_win}) rvcn::overwrite(*v);
+    rs_in.clear_audio();
+    rs_out.clear_audio();
+  }
   ~rvcn_stream() {
+    clear_audio();
     if (be.self && be.destroy) be.destroy(be.self);
   }
 };
@@ -385,6 +392,10 @@ void setup_rates(rvcn_stream* s, int in_rate, int out_rate) {
   rvcn::Resampler a(in_rate, 16000), b(model_rate, out_rate);
   a.reserve(kPiece);
   b.reserve(size_t(s->chunk));
+  s->rs_in.clear_audio();  // what is replaced here is freed
+  s->rs_out.clear_audio();
+  rvcn::overwrite(s->tmp16);
+  rvcn::overwrite(s->oq);
   s->rs_in = std::move(a);
   s->rs_out = std::move(b);
   s->tmp16.assign(s->rs_in.max_out(kPiece), 0.f);
@@ -1025,6 +1036,25 @@ int rvcn_stream_reset(rvcn_stream* s) {
     }
     clear_state(s);
     return int(RVCN_OK);
+  });
+}
+
+int rvcn_stream_clear_audio(rvcn_stream* s) {
+  if (!s) {
+    seterr("rvcn_stream_clear_audio: invalid argument");
+    return RVCN_ERR_ARG;
+  }
+  return guard(RVCN_ERR_RUNTIME, [&] {
+    char err[512] = "";
+    double tm[4] = {0, 0, 0, 0};
+    s->clear_audio();
+    // the backend's own buffers: converting silence overwrites them, as the calls before the first use do
+    int r = s->be.process_window(s->be.self, s->win.data(), s->model_out.data(), tm, err, sizeof err);
+    if (r == RVCN_OK) r = s->be.reset(s->be.self, err, sizeof err);
+    s->clear_audio();
+    clear_state(s);
+    if (r != RVCN_OK) seterr(err[0] ? err : "backend failure");
+    return r;
   });
 }
 

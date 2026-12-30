@@ -23,6 +23,7 @@
 #include <time.h>
 #include <vector>
 #include "../dml/ir.hpp"
+#include "rvcn/resample.hpp"  // overwrite()
 
 namespace rvcn::metal {
 
@@ -569,7 +570,12 @@ class Engine {
     drain();
     if (!async_error_.empty()) throw std::runtime_error("metal: run of " + name + " failed: " + async_error_);
   }
-  ~Engine() { drain(); }
+  ~Engine() {
+    drain();
+    for (size_t i = 0; i < in_elems.size() && i < bufs_.count; ++i) zero_input(int(i));  // audio, or made from it
+    if (out_buf_) std::memset([out_buf_ contents], 0, out_elems * 4);
+    overwrite(out_);
+  }
 
  private:
   Context& cx_;

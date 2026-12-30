@@ -897,6 +897,23 @@ impl Engine {
         check(unsafe { sys::rvcn_stream_reset(self.raw.as_ptr()) })
     }
 
+    /// [`Engine::reset`] に加えて、ストリームとバックエンドのバッファに残っている音声を 0 で上書きする (reset だけでは、次の音声が来る
+    /// まで一部が残る)。変換 1 回分の時間がかかる。失敗したら、エンジンを捨てること (捨てるときにも上書きする)。
+    pub fn clear_audio(&mut self) -> Result<()> {
+        self.overwrite_out();
+        // SAFETY: raw は有効。
+        check(unsafe { sys::rvcn_stream_clear_audio(self.raw.as_ptr()) })
+    }
+
+    fn overwrite_out(&mut self) {
+        self.out.resize(self.out.capacity(), 0.0);
+        for v in &mut self.out {
+            // SAFETY: 有効な参照への書き込み。volatile なので、すぐあとで解放するときも省かれない。
+            unsafe { std::ptr::write_volatile(v, 0.0) };
+        }
+        self.out.clear();
+    }
+
     /// 入力 / 出力のレートを変える (None: 既定)。モデルは作り直さない。[`Engine::reset`] と同じく状態を消す。
     pub fn set_sample_rates(
         &mut self,
@@ -1012,6 +1029,7 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        self.overwrite_out();
         // SAFETY: raw は rvcn_stream_create が返したもので、ここでだけ解放する。
         unsafe { sys::rvcn_stream_destroy(self.raw.as_ptr()) };
     }
