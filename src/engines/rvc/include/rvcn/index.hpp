@@ -523,6 +523,12 @@ class IndexMixer {
   void clear_audio() {
     overwrite(q_);
     overwrite(mix_);
+    for (FeatureIndex::Hit& h : hits_)
+      for (int k = 0; k < FeatureIndex::K; ++k) {
+        static_cast<volatile float&>(h.dist[k]) = 0.f;
+        static_cast<const float* volatile&>(h.vec[k]) = nullptr;
+        static_cast<volatile int64_t&>(h.id[k]) = -1;
+      }
   }
 
   const FeatureIndex::Hit* last_hits() const { return hits_.data(); }

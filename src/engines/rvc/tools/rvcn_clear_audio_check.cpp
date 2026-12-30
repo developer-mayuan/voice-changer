@@ -1,16 +1,18 @@
 // rvc-native: check of rvcn_stream_clear_audio (nothing of the audio stays in the buffers of the stream).
 //   rvcn_clear_audio_check
 // Needs no model: the backend here returns the end of its window unchanged and keeps a copy of the window, as a GPU
-// backend does.  It takes the place of the Metal backend.  The source of the stream is included, not linked, because the
-// check looks into its buffers.
+// backend does, and the level of the last four windows, as one keeps the pitch.  It takes the place of the Metal backend.
+// The source of the stream is included, not linked, because the check looks into its buffers.
 // Exit code: the number of failed lines.
 #include "../src/rvcn_stream.cpp"
 
 namespace {
 
-std::vector<float> g_window;  // what the backend was given last
+std::vector<float> g_window;           // what the backend was given last
+std::vector<float> g_history(4, 0.f);  // what the backend remembers from one window to the next
+std::vector<float> g_used;             // the history as it went into the last conversion
 int g_out = 0;
-bool g_fail = false;
+bool g_fail = false, g_fail_reset = false;
 int g_resets = 0;
 
 int echo(void*, const float* window, float* out, double* times, char* err, size_t errn) {
@@ -19,12 +21,20 @@ int echo(void*, const float* window, float* out, double* times, char* err, size_
     return RVCN_ERR_RUNTIME;
   }
   std::copy(window, window + g_window.size(), g_window.begin());
+  std::rotate(g_history.begin(), g_history.begin() + 1, g_history.end());
+  g_history.back() = *std::max_element(window, window + g_window.size());
+  g_used = g_history;
   std::copy(window + (g_window.size() - size_t(g_out)), window + g_window.size(), out);
   std::fill(times, times + 4, 0.0);
   return RVCN_OK;
 }
-int reset(void*, char*, size_t) {
+int reset(void*, char* err, size_t errn) {
+  if (g_fail_reset) {
+    std::snprintf(err, errn, "the reset failed");
+    return RVCN_ERR_RUNTIME;
+  }
   ++g_resets;
+  std::fill(g_history.begin(), g_history.end(), 0.f);
   return RVCN_OK;
 }
 int nothing(void*, char*, size_t) { return RVCN_OK; }
@@ -94,10 +104,11 @@ int main() {
     play(s, rate);
     rvcn_stream_reset(s);  // compared with this: only a new stream starts with the gate held open
     const std::vector<float> first = play(s, rate);
-    line("the audio is there before", holds(s->win) && holds(s->blk) && holds(s->conv) && holds(s->oq) && holds(s->prev_win) && holds(s->model_out) && holds(s->carry) && holds(g_window));
+    line("the audio is there before", holds(s->win) && holds(s->blk) && holds(s->conv) && holds(s->oq) && holds(s->prev_win) && holds(s->model_out) && holds(s->carry) && holds(g_window) && holds(g_used));
     g_resets = 0;
-    line("clearing works", rvcn_stream_clear_audio(s) == RVCN_OK && g_resets == 1);
+    line("clearing works", rvcn_stream_clear_audio(s) == RVCN_OK && g_resets == 2);
     line("the backend was given silence", !holds(g_window));
+    line("nothing of the windows before went into it", !holds(g_used) && !holds(g_history));
     line("the same input gives the same output as after a reset", !first.empty() && play(s, rate) == first);
     rvcn_stream_clear_audio(s);
     line("the converters have only silence, also behind the end of their history", s->rs_in.silent() && s->rs_out.silent());
@@ -106,16 +117,30 @@ int main() {
     line("no buffer of the stream holds audio", all);
     rvcn_stream_destroy(s);
 
-    s = stream(rate);
-    play(s, rate);
-    g_fail = true;
-    line("a failure of the backend is reported", rvcn_stream_clear_audio(s) == RVCN_ERR_RUNTIME && std::string(rvcn_last_error(nullptr)) == "the converter failed");
-    g_fail = false;
-    all = s->rs_in.silent() && s->rs_out.silent();
-    for (std::vector<float>* v : {&s->win, &s->blk, &s->conv, &s->oq, &s->prev_win, &s->model_out, &s->carry, &s->tmp16}) all &= rvcn::all_silent(*v);
-    line("the buffers of the stream are empty all the same", all);
-    rvcn_stream_destroy(s);
+    for (bool* fail : {&g_fail, &g_fail_reset}) {
+      const bool resets = fail == &g_fail_reset;
+      s = stream(rate);
+      play(s, rate);
+      *fail = true;
+      line(resets ? "a failure of the reset is reported" : "a failure of the backend is reported",
+           rvcn_stream_clear_audio(s) == RVCN_ERR_RUNTIME && std::string(rvcn_last_error(nullptr)) == (resets ? "the reset failed" : "the converter failed"));
+      *fail = false;
+      all = s->rs_in.silent() && s->rs_out.silent();
+      for (std::vector<float>* v : {&s->win, &s->blk, &s->conv, &s->oq, &s->prev_win, &s->model_out, &s->carry, &s->tmp16}) all &= rvcn::all_silent(*v);
+      line("the buffers of the stream are empty all the same", all);
+      rvcn_stream_destroy(s);
+    }
   }
+  rvcn::IndexMixer mixer;
+  mixer.prepare(100, 50, 0);
+  auto* hits = const_cast<rvcn::FeatureIndex::Hit*>(mixer.last_hits());
+  for (int i = 0; i < mixer.queries(); ++i)
+    for (int k = 0; k < rvcn::FeatureIndex::K; ++k) hits[i].dist[k] = 1.f, hits[i].vec[k] = g_window.data(), hits[i].id[k] = 7;
+  mixer.clear_audio();
+  bool none = mixer.queries() > 0;
+  for (int i = 0; i < mixer.queries(); ++i)
+    for (int k = 0; k < rvcn::FeatureIndex::K; ++k) none &= hits[i].dist[k] == 0.f && !hits[i].vec[k] && hits[i].id[k] == -1;
+  line("the hits of the index search are forgotten", none);
   line("no stream: an error, no crash", rvcn_stream_clear_audio(nullptr) == RVCN_ERR_ARG);
   std::printf("%d failed\n", g_failed);
   return g_failed;

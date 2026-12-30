@@ -83,6 +83,10 @@ struct MetalStage : dml::StageBackend {
     ms_hubert = t1 - t0;  // chain: only the remaining wait
     ms_synth = wall_ms() - t1 - p.ms_index;
   }
+  // Before it is freed: silence takes the place of the audio in the memory of the CPU pitch model.
+  void clear_audio() {
+    if (cpu_rmvpe) cpu_rmvpe->infer(std::vector<float>(size_t(p.f0_samples)).data(), f0_tmp.data());
+  }
   std::vector<float> phone_buf_;
 };
 
