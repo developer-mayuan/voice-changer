@@ -2367,6 +2367,77 @@ fn take_back(out: &mut Vec<f32>, owed: &mut usize) {
     *owed -= n;
 }
 
+/// 遅延を無音で戻すとき、これまでにいちばん長くかかったブロックの処理時間に加えて、出力のキューに残す余裕 (ms)。
+const SPARE_MS: f64 = 100.0;
+
+/// 間に合わなかったブロックのあと、遅延を戻し始めるまでに続けて間に合う必要のあるブロック数 (0.5 秒のブロックで 10 秒)。過負荷の途中の
+/// 短い無音で戻すと、余裕がなくなって、次の語からまた途切れる。
+const CALM_BLOCKS: u32 = 20;
+
+/// ブロックの処理時間から決める、遅延を戻してよいかと、そのときに残す余裕。
+struct Pace {
+    /// 開始してから、間に合ったブロックのうちいちばん長かった処理時間。
+    longest_ms: f64,
+    /// 続けて間に合ったブロックの数。
+    in_time: u32,
+}
+
+impl Pace {
+    fn new() -> Pace {
+        Pace {
+            longest_ms: 0.0,
+            in_time: CALM_BLOCKS,
+        }
+    }
+    fn took(&mut self, ms: f64, chunk_ms: f64) {
+        if ms > chunk_ms {
+            self.in_time = 0; // これに備えた余裕は持たない (遅延が長いままになる)
+        } else {
+            self.in_time = self.in_time.saturating_add(1);
+            self.longest_ms = self.longest_ms.max(ms);
+        }
+    }
+    /// 出力のキューに残すサンプル数。まだ戻さないときは usize::MAX。
+    fn reserve(&self, rate: usize) -> usize {
+        if self.in_time < CALM_BLOCKS {
+            return usize::MAX;
+        }
+        ((self.longest_ms + SPARE_MS) * rate as f64 / 1000.0) as usize
+    }
+}
+
+/// マイクのリングから 1 ブロック (`buf` の長さ) を取り出す。滞留が `limit` を超えていたら、超えた分と 1 ブロックを古い方から
+/// 捨てる。1 ブロック多く捨てるのは、処理が追いつかない間、ブロックのたびに途切れないようにするため (短い途切れを続けるより、まとめて)。
+/// 戻り値: 捨てた数。1 ブロックそろっていなければ None。
+fn from_mic(consumer: &mut Consumer, limit: usize, buf: &mut [f32]) -> Option<usize> {
+    let waiting = consumer.len().checked_sub(buf.len())?;
+    let over = waiting.saturating_sub(limit);
+    let dropped = if over > 0 { consumer.skip(waiting.min(over + buf.len())) } else { 0 };
+    consumer.pop(buf);
+    Some(dropped)
+}
+
+/// 無音のブロックのうち、出力へ渡す長さ。処理が追いつかなかったあとに長くなった遅延を、ここで戻す。0 のサンプルだけを終わりから
+/// 取り、1 ブロックの半分は残す。渡したあと次のブロックが届くまで (`chunk`) を除いて、キューに `reserve` が残る分までしか取らない。
+fn caught_up(block: &[f32], queued: usize, chunk: usize, reserve: usize) -> usize {
+    let silent = block.iter().rev().take_while(|v| **v == 0.0).count();
+    let least = reserve.saturating_add(chunk).saturating_sub(queued).max(chunk / 2);
+    (block.len() - silent).max(least).min(block.len())
+}
+
+/// 1 ブロックを出力のリングへ渡す。無音なら遅延を戻す ([`caught_up`])。
+/// それでも `limit` + 2 ブロックを超えてたまっていたら、超えた分と 1 ブロックを古い方から捨てる (戻り値: true)。1 ブロック多く捨てるのは、
+/// 出力デバイスの時計が遅いときに、ブロックのたびに少しずつ途切れないようにするため。
+fn to_speaker(producer: &mut Producer, audio: &AudioShared, block: &[f32], chunk: usize, limit: usize, reserve: usize) -> bool {
+    let queued = producer.len();
+    producer.push(&block[..caught_up(block, queued, chunk, reserve)]);
+    let over = queued > limit + 2 * chunk;
+    if over {
+        audio.trim_to.store(limit + 2 * chunk, Ordering::Release);
+    }
+    over
+}
+
 /// 1 ブロックを変換して `out` に入れる。GPU での実行時の失敗は、続けて [`MAX_FAILED_IN_A_ROW`] 回になるまでは、そのブロックを
 /// 同じ長さの無音にし、エンジンの履歴を消して続ける (Ok(Some(失敗の内容)))。Err のときは止める。
 /// `failed` は続けて失敗した回数。実際に変換できたときだけ 0 に戻す (ゲートで変換しなかったブロックは GPU を使っていない)。
@@ -2447,6 +2518,7 @@ struct Worker {
     session: Option<u64>,
     times: Vec<f64>,
     time_pos: usize,
+    pace: Pace,
     perf: PerfStatus,
     mic_dropped: u64,
     buf_in: Vec<f32>,
@@ -2499,6 +2571,7 @@ impl Worker {
             session: None,
             times: Vec::with_capacity(512),
             time_pos: 0,
+            pace: Pace::new(),
             perf: PerfStatus::default(),
             mic_dropped: 0,
             buf_in: Vec::new(),
@@ -2541,6 +2614,7 @@ impl Worker {
         self.log.summary_misses = 0;
         self.times.clear();
         self.time_pos = 0;
+        self.pace = Pace::new();
         self.perf = PerfStatus::default();
         self.mic_dropped = 0;
     }
@@ -3581,14 +3655,9 @@ impl Worker {
                         .wait_input(consumer, need, Duration::from_millis(10));
                     return None;
                 }
-                if have > need + max_backlog_ms * per_ms {
-                    let drop = have - need;
-                    consumer.skip(drop);
-                    self.mic_dropped += drop as u64;
-                    self.perf.input_dropped_ms = self.mic_dropped as f64 * 1000.0 / in_rate as f64;
-                }
                 self.buf_in.resize(need, 0.0);
-                consumer.pop(&mut self.buf_in);
+                self.mic_dropped += from_mic(consumer, max_backlog_ms * per_ms, &mut self.buf_in)? as u64;
+                self.perf.input_dropped_ms = self.mic_dropped as f64 * 1000.0 / in_rate as f64;
                 self.perf.input_queue_ms = consumer.len() as f64 * 1000.0 / in_rate as f64;
                 Some((0, 0))
             }
@@ -3620,16 +3689,12 @@ impl Worker {
         match &mut io.sink {
             Sink::Speaker { producer, .. } => {
                 let rate = self.rates.1.max(1) as usize;
-                let queued = producer.len();
-                self.perf.output_queue_ms = queued as f64 * 1000.0 / rate as f64;
-                producer.push(block);
+                self.perf.output_queue_ms = producer.len() as f64 * 1000.0 / rate as f64;
+                let chunk = self.desired.model_settings.chunk_ms() as usize * rate / 1000;
                 // 出力デバイスの時計が入力より遅いと、たまり続けて遅れが伸びる (リングは 2 秒以上ある)。入力の滞留を
                 // まとめて変換した分 (max_backlog まで) は許し、それを超えたら古い分を捨てる
                 let backlog_ms = self.desired.global.max_backlog_ms().max(250) as usize;
-                if queued > backlog_ms * rate / 1000 + 2 * block.len() {
-                    io.audio
-                        .trim_to
-                        .store(block.len() + rate / 10, Ordering::Release);
+                if to_speaker(producer, &io.audio, block, chunk, backlog_ms * rate / 1000, self.pace.reserve(rate)) {
                     self.perf.device_out_overruns += 1;
                 }
             }
@@ -3749,6 +3814,7 @@ impl Worker {
         if ms > chunk_ms as f64 {
             self.perf.deadline_misses += 1;
         }
+        self.pace.took(ms, chunk_ms as f64);
         let mut sorted = self.times.clone();
         sorted.sort_by(|a, b| a.total_cmp(b));
         self.perf.proc_ms_p50 = sorted[sorted.len() / 2];
@@ -4239,5 +4305,250 @@ mod tests {
         let (mut silent, mut owed) = (vec![0.0; 4], 9);
         take_back(&mut silent, &mut owed);
         assert_eq!((silent.len(), owed), (1, 6));
+    }
+
+    /// マイク → 変換 → スピーカーを、本物のリングとコールバック側、作り物の時刻で動かす (48 kHz、1 ブロック 0.5 秒、デバイスは 10 ms ずつ)。
+    /// 入力のサンプルは、すべて違う値にする。変換は入力をそのまま返し、静かなブロックは 0 にする。
+    struct Line {
+        out: Vec<f32>,
+        /// 渡すたびに: その直前の出力のキュー (サンプル数)、間に合わずに途切れたコールバックの累計。
+        pushes: Vec<(usize, u64)>,
+        dropped: usize,
+        trims: usize,
+    }
+
+    const CHUNK: usize = 24_000;
+    const TICK: usize = 480;
+
+    /// `kinds`: 0.5 秒ごとに `w` 語、`q` 静か。`ms(i)`: i 番目の語のブロックの処理時間 (静かなブロックは 1 ms)。`limit_ms`: max_backlog。
+    /// `catch_up`: 遅延を無音で戻すか。
+    fn line(kinds: &str, ms: impl Fn(usize) -> f64, limit_ms: usize, catch_up: bool) -> Line {
+        let word = |v: f32| kinds.as_bytes()[((v * 16_777_216.0) as usize - 1) / CHUNK] == b'w';
+        let audio = Arc::new(AudioShared::new(0.0));
+        audio.accepting.store(true, Ordering::Release);
+        let (producer, mut mic) = ring::ring(192_000 * 2);
+        let mut capture = Capture::new(producer, audio.clone());
+        let (mut producer, consumer) = ring::ring(192_000 * 2);
+        let mut render = Render::new(consumer, audio.clone());
+        let mut line = Line { out: Vec::new(), pushes: Vec::new(), dropped: 0, trims: 0 };
+        let (mut at, mut words, mut pace, mut free) = (0, 0, Pace::new(), 0.0f64);
+        let mut working: Option<(Vec<f32>, f64, f64)> = None;
+        let (mut buf, mut tick) = (vec![0.0; CHUNK], [0.0; TICK]);
+        // 入力が終わったあとは、出力が空になるまで
+        while at < kinds.len() * CHUNK || working.is_some() || mic.len() >= CHUNK || producer.len() > 0 {
+            if at < kinds.len() * CHUNK {
+                let input: Vec<f32> = (at + 1..=at + TICK).map(|i| i as f32 / 16_777_216.0).collect();
+                capture.feed(&input);
+            }
+            at += TICK;
+            let now = at as f64 / 48.0;
+            loop {
+                if let Some((block, done, took)) = working.take_if(|w| w.1 <= now) {
+                    line.pushes.push((producer.len(), audio.out_underruns.load(Ordering::Relaxed)));
+                    let reserve = if catch_up { pace.reserve(48_000) } else { usize::MAX };
+                    line.trims += usize::from(to_speaker(&mut producer, &audio, &block, CHUNK, limit_ms.max(250) * 48, reserve));
+                    pace.took(took, 500.0);
+                    free = done;
+                }
+                if working.is_some() {
+                    break;
+                }
+                let Some(dropped) = from_mic(&mut mic, limit_ms * 48, &mut buf) else { break };
+                line.dropped += dropped;
+                let took = if buf.iter().any(|v| word(*v)) {
+                    words += 1;
+                    ms(words - 1)
+                } else {
+                    buf.fill(0.0);
+                    1.0
+                };
+                working = Some((buf.clone(), free.max(now) + took, took));
+            }
+            render.fill(&mut tick);
+            line.out.extend_from_slice(&tick);
+        }
+        assert_eq!(audio.in_overruns.load(Ordering::Relaxed), 0);
+        line
+    }
+
+    impl Line {
+        /// 出力に出た入力の番号 (0 = 最初のサンプル)。どれも 1 度だけ、入力の順に出ていることも確かめる。
+        fn played(&self) -> Vec<usize> {
+            let at: Vec<usize> = self.out.iter().filter(|v| **v != 0.0).map(|v| (v * 16_777_216.0) as usize - 1).collect();
+            assert!(at.windows(2).all(|w| w[0] < w[1]));
+            at
+        }
+        fn gaps(&self) -> u64 {
+            self.pushes.last().unwrap().1
+        }
+    }
+
+    /// `n` ブロックが `slow` ms かかる過負荷 (`from` 番目の語から)。ほかは 100 ms。
+    fn overload(from: usize, n: usize, slow: f64) -> impl Fn(usize) -> f64 {
+        move |i| if (from..from + n).contains(&i) { slow } else { 100.0 }
+    }
+
+    #[test]
+    fn speech_within_the_limit_is_not_lost() {
+        for (limit, n, slow) in [(400, 2, 680.0), (3000, 8, 800.0)] {
+            for catch_up in [false, true] {
+                let l = line(&("w".repeat(30) + "qqqqqqqqqq"), overload(5, n, slow), limit, catch_up);
+                assert_eq!((l.dropped, l.trims), (0, 0), "{limit}");
+                assert_eq!(l.played().len(), 30 * CHUNK, "{limit}");
+            }
+        }
+    }
+
+    #[test]
+    fn delay_after_an_overload_is_taken_back_in_silence() {
+        // 5 番目と 6 番目が間に合わず 1 秒遅れる。そのあと 20 ブロックはそのまま、続く 5 ブロック (2.5 秒) の無音で戻る
+        let kinds = "w".repeat(12) + &"q".repeat(14 + 5) + "wwww";
+        let run = |catch_up| line(&kinds, overload(4, 2, 1000.0), 3000, catch_up);
+        let (with, without) = (run(true), run(false));
+        let least = 200 * 48; // いちばん長かった 100 ms + SPARE_MS
+        assert_eq!(with.pushes[..27], without.pushes[..27]);
+        assert!(with.pushes[27].0 < without.pushes[27].0);
+        assert!(without.pushes[31].0 > with.pushes[31].0 + 44_000, "{:?} {:?}", without.pushes, with.pushes);
+        // 語のブロックは処理に 100 ms かかる間にキューが減っている
+        assert!(with.pushes[31].0 >= least - 100 * 48 - TICK && with.pushes[31].0 <= least, "{:?}", with.pushes);
+        assert_eq!(with.gaps(), without.gaps());
+        assert_eq!(with.played(), without.played());
+        assert_eq!(with.played().len(), 16 * CHUNK);
+    }
+
+    #[test]
+    fn catching_up_keeps_the_reserve_and_half_of_the_silence() {
+        for queued in (0..200_000).step_by(997) {
+            for reserve in [0, 4_800, 13_248, 28_800, usize::MAX] {
+                // 16_800: 直前の音の 0.15 秒を、エンジンがもう戻した無音のブロック
+                for (sound, len) in [(0, CHUNK), (2_400, CHUNK), (0, 16_800), (CHUNK, CHUNK), (23_000, CHUNK)] {
+                    let block: Vec<f32> = (0..len).map(|i| if i < sound { 0.5 } else { 0.0 }).collect();
+                    let n = caught_up(&block, queued, CHUNK, reserve);
+                    assert!(n >= sound && n <= len);
+                    if n < len {
+                        assert!(n >= CHUNK / 2 && queued + n >= reserve.saturating_add(CHUNK), "{queued} {reserve} {sound} {len}: {n}");
+                    }
+                }
+            }
+        }
+        assert_eq!(caught_up(&[0.0; CHUNK], 100_000, CHUNK, 9_600), CHUNK / 2);
+        assert_eq!(caught_up(&[0.0; CHUNK], 14_600, CHUNK, 9_600), CHUNK - 5_000);
+    }
+
+    /// 0 以上 1 未満。同じ種からは同じ列。
+    fn made_up(seed: u64) -> impl FnMut() -> f64 {
+        let mut x = seed * 2 + 1;
+        move || {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (x >> 33) as f64 / (1u64 << 31) as f64
+        }
+    }
+
+    /// 話し (2 〜 8 ブロック) と静かなところ (2 〜 10 ブロック) を交互に、`blocks` ブロック以上。
+    fn talk(random: &mut impl FnMut() -> f64, blocks: usize) -> String {
+        let mut kinds = String::new();
+        while kinds.len() < blocks {
+            kinds += &"w".repeat(2 + (random() * 7.0) as usize);
+            kinds += &"q".repeat(2 + (random() * 9.0) as usize);
+        }
+        kinds
+    }
+
+    #[test]
+    fn without_an_overload_the_output_is_the_same() {
+        for seed in 0..10 {
+            let mut random = made_up(seed);
+            let kinds = talk(&mut random, 240);
+            let ms: Vec<f64> = kinds.chars().map(|_| 20.0 + 160.0 * random()).collect();
+            let run = |catch_up| line(&kinds, |i| ms[i], 400, catch_up);
+            let (with, without) = (run(true), run(false));
+            assert!(with.out == without.out && with.pushes == without.pushes, "{seed}");
+        }
+    }
+
+    #[test]
+    fn only_what_is_over_the_limit_and_a_block_is_lost() {
+        // 入力: 超えた分と 1 ブロック。上限が 1 ブロックより短ければ、最新の 1 ブロックだけが残る
+        let (mut producer, mut mic) = ring::ring(192_000 * 2);
+        let input: Vec<f32> = (0..100_000).map(|i| i as f32).collect();
+        for limit in [400 * 48, 3000 * 48] {
+            for (waiting, dropped) in [(limit, 0), (limit + 7, (limit + 7).min(CHUNK + 7))] {
+                mic.skip(usize::MAX);
+                let mut left = CHUNK + waiting;
+                while left > 0 {
+                    left -= producer.push(&input[..left.min(100_000)]);
+                }
+                let mut buf = vec![0.0; CHUNK];
+                assert_eq!(from_mic(&mut mic, limit, &mut buf), Some(dropped));
+                assert_eq!((buf[0], mic.len()), (dropped as f32, waiting - dropped));
+            }
+            assert!(from_mic(&mut mic, limit, &mut vec![0.0; limit + 1]).is_none());
+            assert_eq!(mic.len(), limit + 7 - (limit + 7).min(CHUNK + 7));
+        }
+        // 続けて話している間の長い過負荷: 入力から捨てた分と、出力から捨てた分だけが無い
+        for (limit, slow) in [(400, 700.0), (3000, 800.0)] {
+            let l = line(&"w".repeat(60), overload(5, 30, slow), limit, true);
+            assert!(l.dropped > 0);
+            let lost = 60 * CHUNK - l.played().len();
+            // 出力から 1 回に捨てるのは、超えた分 (1 ブロックまで) と 1 ブロック。終わりの 1 ブロックに満たない入力は変換されない
+            assert!(lost >= l.dropped && lost < l.dropped + (2 * l.trims + 1) * CHUNK, "{lost} {} {}", l.dropped, l.trims);
+        }
+        // 出力: 超えたら、上限まで残す
+        let audio = Arc::new(AudioShared::new(0.0));
+        let (mut producer, consumer) = ring::ring(192_000 * 2);
+        let mut render = Render::new(consumer, audio.clone());
+        for limit in [400 * 48, 3000 * 48] {
+            producer.push(&vec![0.5; limit + 2 * CHUNK + 1 - producer.len()]);
+            assert!(to_speaker(&mut producer, &audio, &[0.5; CHUNK], CHUNK, limit, 0));
+            render.fill(&mut [0.0; TICK]);
+            assert_eq!(producer.len(), limit + 2 * CHUNK - TICK);
+            assert!(!to_speaker(&mut producer, &audio, &[0.5; CHUNK], CHUNK, limit, 0));
+            render.fill(&mut vec![0.0; 3 * CHUNK]);
+        }
+    }
+
+    #[test]
+    fn pauses_within_an_overload_do_not_use_up_the_reserve() {
+        // 30 秒の過負荷の中に 1 〜 5 秒の無音。CALM_BLOCKS より長い無音があれば、過負荷の途中でも戻すので、成り立たない
+        for seed in 0..20 {
+            let mut random = made_up(seed);
+            let kinds = talk(&mut random, 360);
+            let first = |at: usize| kinds[..at].matches('w').count();
+            let slow = first(120)..first(180);
+            let ms: Vec<f64> = (0..kinds.len())
+                .map(|i| if slow.contains(&i) { 520.0 + 280.0 * random() } else if i == 0 { 180.0 } else { 20.0 + 160.0 * random() })
+                .collect();
+            let run = |catch_up| line(&kinds, |i| ms[i], 3000, catch_up);
+            let (with, without) = (run(true), run(false));
+            assert_eq!(with.gaps(), without.gaps(), "{seed}");
+            assert_eq!(with.played(), without.played(), "{seed}");
+            assert!(with.out.len() < without.out.len(), "{seed}");
+        }
+    }
+
+    #[test]
+    fn catching_up_makes_no_gap_for_ordinary_blocks() {
+        // 1 分は 180 ms まで (最初のブロックは 180 ms)、それから過負荷、そのあとは 270 ms まで (180 + SPARE_MS から、デバイスの 10 ms を引いた分)
+        let mut caught = 0;
+        for seed in 0..20 {
+            let mut random = made_up(seed);
+            let (before, after) = (talk(&mut random, 120), talk(&mut random, 240));
+            let kinds = before.clone() + &"w".repeat(8) + "qqqq" + &after;
+            let first = before.matches('w').count();
+            let ms: Vec<f64> = (0..kinds.len())
+                .map(|i| match i {
+                    0 => 180.0,
+                    _ if i < first => 20.0 + 160.0 * random(),
+                    _ if i < first + 6 => 520.0 + 280.0 * random(),
+                    _ => 20.0 + 250.0 * random(),
+                })
+                .collect();
+            let run = |catch_up| line(&kinds, |i| ms[i], 3000, catch_up);
+            let (with, without) = (run(true), run(false));
+            assert_eq!(with.gaps(), without.gaps(), "{seed}");
+            assert_eq!(with.played(), without.played(), "{seed}");
+            caught += usize::from(with.out.len() < without.out.len());
+        }
+        assert_eq!(caught, 20);
     }
 }
