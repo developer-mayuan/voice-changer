@@ -31,6 +31,7 @@ struct MetalBackend {
       clear_index_buffers();
       if (sp) sp->clear_audio();
       if (gp) gp->clear_audio();
+      if (sbe) sbe->clear_audio();
     } catch (...) {  // out of memory
     }
     sbe.reset();  // engines before the pipelines and the device they refer to

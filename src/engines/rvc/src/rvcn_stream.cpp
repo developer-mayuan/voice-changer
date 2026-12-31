@@ -1048,8 +1048,10 @@ int rvcn_stream_clear_audio(rvcn_stream* s) {
     char err[512] = "";
     double tm[4] = {0, 0, 0, 0};
     s->clear_audio();
-    // the backend's own buffers: converting silence overwrites them, as the calls before the first use do
-    int r = s->be.process_window(s->be.self, s->win.data(), s->model_out.data(), tm, err, sizeof err);
+    // the backend's own buffers: converting silence overwrites them, as the calls before the first use do.  Reset first:
+    // a window also takes the pitch of the ones before it, which would go into those buffers again.
+    int r = s->be.reset(s->be.self, err, sizeof err);
+    if (r == RVCN_OK) r = s->be.process_window(s->be.self, s->win.data(), s->model_out.data(), tm, err, sizeof err);
     if (r == RVCN_OK) r = s->be.reset(s->be.self, err, sizeof err);
     s->clear_audio();
     clear_state(s);

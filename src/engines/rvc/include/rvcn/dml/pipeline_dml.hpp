@@ -236,9 +236,14 @@ class DmlPipeline {
   // Before the pipeline is freed: overwrites what the calls left in its memory (the mel spectrogram with that of silence).
   void clear_audio() {
     for (std::vector<float>* v : {&sal_, &cache_pitchf_, &pitchf_}) overwrite(*v);
+    for (std::vector<double>* v : {&f0_, &f0_raw}) overwrite(*v);
+    for (std::vector<int32_t>* v : {&cache_pitch_, &pitch_}) overwrite(*v);
     for (std::vector<float>& v : stage_) overwrite(v);
     mixer.clear_audio();
-    if (has_f0) rmvpe_->compute_mel(std::vector<float>(size_t(f0_samples)).data());
+    if (has_f0) {
+      rmvpe_->compute_mel(std::vector<float>(size_t(f0_samples)).data());
+      synth_->run_source(cache_pitchf_.data(), noise_.data());  // the sine of the last pitch
+    }
   }
 
  private:

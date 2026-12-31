@@ -21,11 +21,12 @@ namespace rvcn {
 
 // Overwrites audio with zeros, in all the memory of the vector: behind its end there may be older audio.  volatile: the
 // compiler has to keep the writes even if the memory is freed right after.
-inline void overwrite(std::vector<float>& v) {
+template <class T>
+void overwrite(std::vector<T>& v) {
   const size_t n = v.size();
   v.resize(v.capacity());
-  volatile float* p = v.data();
-  for (size_t i = 0; i < v.size(); ++i) p[i] = 0.f;
+  volatile T* p = v.data();
+  for (size_t i = 0; i < v.size(); ++i) p[i] = T(0);
   v.resize(n);
 }
 
